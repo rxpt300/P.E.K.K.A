@@ -1,3 +1,5 @@
+param([switch]$Check)
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -118,6 +120,16 @@ if (-not @($ollamaTags.models | Where-Object { $_.name -like "llama3.2*" }).Coun
     if ($LASTEXITCODE -ne 0) { throw "The llama3.2 model download failed." }
 }
 
+if ($Check) {
+    foreach ($tool in @("node", "cargo")) {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "Required tool '$tool' is not available on PATH."
+        }
+    }
+    Write-Host "[CHECK] Setup verification passed. Backend and desktop app were not started."
+    exit 0
+}
+
 # 4) Start the speech backend if it isn't already running
 $backendReady = $false
 try {
@@ -165,7 +177,15 @@ if (-not $backendReady) {
 try {
     Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/voice/status" -Headers $controlHeaders -TimeoutSec 5 | Out-Null
 } catch {
-    throw "Backend authentication failed. Stop the existing backend, then run this launcher again."
+    $statusCode = 0
+    if ($_.Exception.Response) { $statusCode = [int]$_.Exception.Response.StatusCode }
+    if ($statusCode -eq 503) {
+        throw "The existing backend has no valid control key. Close that backend, then run this launcher again. Do not delete your key file."
+    }
+    if ($statusCode -eq 401) {
+        throw "The existing backend uses a different control key. Close that backend and the app, then run this launcher again."
+    }
+    throw "Could not verify backend authentication (HTTP $statusCode; 0 means no response). Check the backend and restart it with this launcher."
 }
 
 # 6) Start the desktop app (blocks until you close it)

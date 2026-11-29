@@ -524,7 +524,7 @@ export function usePekkaState({
       listenerSessionRef.current = false;
       await listenerRestoreRef.current;
       if (activeSessionIdRef.current !== targetSessionId) return;
-      const voiceStatus = await getVoiceStatus();
+      const voiceStatus = await getVoiceStatus({ strict: true });
       if (activeSessionIdRef.current !== targetSessionId) return;
       if (!voiceStatus?.listener) {
         throw new Error("Could not verify microphone listener state. Check the speech engine and retry.");
@@ -552,7 +552,7 @@ export function usePekkaState({
         restoreVoiceListener(lease);
         return;
       }
-      const handoff = await getVoiceStatus();
+      const handoff = await getVoiceStatus({ strict: true });
       if (activeSessionIdRef.current !== targetSessionId) return;
       if (!handoff?.listener || handoff.listener.enabled || handoff.listener.thread_alive !== false || handoff.live?.active) {
         throw new Error("Microphone ownership is not released. Stop Live voice or wait for the listener, then retry.");
