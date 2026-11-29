@@ -79,10 +79,18 @@ function mapMicrophoneError(error) {
 
 function requestMicWithTimeout(constraints = { audio: true }) {
   let timeoutId = null;
+  let timedOut = false;
 
-  const micPromise = navigator.mediaDevices.getUserMedia(constraints);
+  const micPromise = navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+    if (timedOut) {
+      stopStream(stream);
+      throw new Error("Microphone request expired.");
+    }
+    return stream;
+  });
   const timeoutPromise = new Promise((_, reject) => {
     timeoutId = window.setTimeout(() => {
+      timedOut = true;
       reject(
         new Error(
           "Microphone request timed out. Check Windows microphone permissions and retry."
@@ -98,7 +106,17 @@ function requestMicWithTimeout(constraints = { audio: true }) {
   });
 }
 
-async function acquireAudioStream() {
+function stopStream(stream) {
+  stream.getTracks().forEach((track) => {
+    try {
+      track.stop();
+    } catch {
+      // A disconnected device may already have stopped its tracks.
+    }
+  });
+}
+
+async function acquireAudioStream(isCurrent) {
   try {
     return await requestMicWithTimeout({ audio: true });
   } catch (primaryError) {
@@ -109,7 +127,7 @@ async function acquireAudioStream() {
 
     // If the Windows default input fails (e.g. disconnected virtual mic or exclusive lock),
     // try other enumerated audioinput devices before surfacing an error.
-    if (typeof navigator.mediaDevices.enumerateDevices === "function") {
+    if (isCurrent() && typeof navigator.mediaDevices.enumerateDevices === "function") {
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         const fallbackInputs = devices.filter(
@@ -121,6 +139,7 @@ async function acquireAudioStream() {
         );
 
         for (const device of fallbackInputs) {
+          if (!isCurrent()) throw primaryError;
           try {
             return await requestMicWithTimeout({
               audio: { deviceId: { exact: device.deviceId } },
@@ -155,12 +174,14 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
   const isStoppingRef = useRef(false);
   const lastMeterUpdateRef = useRef(0);
   const onUnexpectedErrorRef = useRef(onUnexpectedError);
+  const acquisitionGenerationRef = useRef(0);
 
   useEffect(() => {
     onUnexpectedErrorRef.current = onUnexpectedError;
   }, [onUnexpectedError]);
 
   const cleanupAudioResources = useCallback(() => {
+    acquisitionGenerationRef.current += 1;
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
@@ -176,17 +197,19 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
     }
 
     if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch {
-          // Ignore track stop errors during teardown.
-        }
-      });
+      stopStream(mediaStreamRef.current);
       mediaStreamRef.current = null;
     }
 
+    const recorder = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        // The device may already have ended the recording.
+      }
+    }
     isStartingRef.current = false;
     isStoppingRef.current = false;
     setAudioLevels(IDLE_WAVEFORM_LEVELS);
@@ -299,28 +322,37 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
 
     isStartingRef.current = true;
     chunksRef.current = [];
+    const generation = ++acquisitionGenerationRef.current;
+    const isCurrent = () => acquisitionGenerationRef.current === generation;
 
     try {
-      const stream = await acquireAudioStream();
+      const stream = await acquireAudioStream(isCurrent);
+      if (!isCurrent()) {
+        stopStream(stream);
+        return false;
+      }
       mediaStreamRef.current = stream;
 
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx) {
           const audioContext = new AudioCtx();
+          audioContextRef.current = audioContext;
           if (audioContext.state === "suspended") {
             await audioContext.resume().catch(() => {});
           }
+          if (!isCurrent()) return false;
           const source = audioContext.createMediaStreamSource(stream);
           const analyser = audioContext.createAnalyser();
           analyser.fftSize = 256;
           analyser.smoothingTimeConstant = 0.45;
           source.connect(analyser);
 
-          audioContextRef.current = audioContext;
           analyserRef.current = analyser;
         }
       } catch {
+        if (!isCurrent()) return false;
+        audioContextRef.current?.close().catch(() => {});
         audioContextRef.current = null;
         analyserRef.current = null;
       }
@@ -331,12 +363,13 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
         : new MediaRecorder(stream);
 
       recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
+        if (isCurrent() && event.data && event.data.size > 0) {
           chunksRef.current.push(event.data);
         }
       };
 
       recorder.onerror = () => {
+        if (!isCurrent()) return;
         cleanupAudioResources();
         onUnexpectedErrorRef.current?.("Audio recording failed unexpectedly.");
       };
@@ -347,6 +380,7 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
       isStartingRef.current = false;
       return true;
     } catch (error) {
+      if (!isCurrent()) return false;
       cleanupAudioResources();
       throw new Error(mapMicrophoneError(error));
     }
@@ -354,6 +388,8 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
 
   const stopRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
+    const generation = acquisitionGenerationRef.current;
+    const isCurrent = () => acquisitionGenerationRef.current === generation;
 
     if (!recorder) {
       cleanupAudioResources();
@@ -376,6 +412,10 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
       }
 
       recorder.onstop = () => {
+        if (!isCurrent()) {
+          resolve(null);
+          return;
+        }
         const blobType = recorder.mimeType || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: blobType });
         chunksRef.current = [];
@@ -384,6 +424,10 @@ export function useVoiceRecorder({ onUnexpectedError } = {}) {
       };
 
       recorder.onerror = () => {
+        if (!isCurrent()) {
+          resolve(null);
+          return;
+        }
         chunksRef.current = [];
         cleanupAudioResources();
         reject(new Error("Failed while finalizing audio recording."));

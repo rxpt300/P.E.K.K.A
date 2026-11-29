@@ -10,6 +10,8 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
+from .mode import current_mode
+
 logger = logging.getLogger("pekka.gemini")
 
 _SKIP = re.compile(r"tts|image|audio|live|embedding|exp|vision|learnlm|gemma|aqa|robotics|computer-use|transcribe|preview")
@@ -60,8 +62,7 @@ class GeminiLLM:
 
     @property
     def configured(self) -> bool:
-        mode = os.getenv("PEKKA_LLM_MODE", "auto").strip().lower()
-        return mode != "offline" and bool(self.api_key)
+        return current_mode() == "auto" and bool(self.api_key)
 
     def _get_client(self) -> Any:
         if not self.configured:

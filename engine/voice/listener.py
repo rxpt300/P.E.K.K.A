@@ -10,6 +10,7 @@ Listens continuously on the default microphone:
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import logging
 import os
 from pathlib import Path
@@ -81,36 +82,58 @@ class VoiceListener:
         self._quiet_until = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._capture_requested = threading.Event()
+        self._generation = 0
+        self._lifecycle_lock = threading.RLock()
+        self._busy_generation: int | None = None
+        self._turn_generation: ContextVar[int | None] = ContextVar("listener_turn_generation", default=None)
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> dict[str, Any]:
-        if self._thread is not None and self._thread.is_alive():
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                if not self.enabled:
+                    self.state = "stopping"
+                    self.last_error = "Previous microphone session is still stopping. Please retry shortly."
+                return self.status()
+            self._loop = loop
+            self._generation += 1
+            generation = self._generation
+            self._stop = stop = threading.Event()
+            self._capture_requested = capture_requested = threading.Event()
+            self.enabled = True
+            self.state = "listening"
+            self.last_error = None
+            self._publish("idle", transcript="")
+            self._thread = threading.Thread(
+                target=self._run_wake_loop, args=(stop, generation, capture_requested), daemon=True,
+            )
+            self._thread.start()
             return self.status()
-        self._loop = loop
-        self._stop.clear()
-        self.enabled = True
-        self.state = "listening"
-        self.last_error = None
-        self._publish("idle", transcript="")
-        self._thread = threading.Thread(target=self._wake_loop, args=(self._stop,), daemon=True)
-        self._thread.start()
-        return self.status()
 
     def stop(self) -> dict[str, Any]:
-        self._stop.set()
-        self.enabled = False
-        self.state = "idle"
-        self._capture_requested.clear()
-        thread = self._thread
+        with self._lifecycle_lock:
+            self._stop.set()
+            self.enabled = False
+            self._generation += 1
+            stopped_generation = self._generation
+            self.state = "stopping"
+            self._capture_requested.clear()
+            if self._busy_generation is not None:
+                self._release_busy(self._busy_generation)
+            thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
-        if thread is None or not thread.is_alive():
-            self._thread = None
-        self._publish("idle", transcript="")
+        with self._lifecycle_lock:
+            if self._generation == stopped_generation:
+                if thread is None or not thread.is_alive():
+                    self._thread = None
+                    self.state = "idle"
+                self._publish("idle", transcript="")
         return self.status()
 
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "thread_alive": bool(self._thread and self._thread.is_alive()),
             "state": self.state,
             "wake_name": self.wake_name,
             "any_speech": self.any_speech,
@@ -122,64 +145,122 @@ class VoiceListener:
             "event": dict(self.event),
         }
 
-    def _publish(self, phase: str, *, transcript: str = "", response_text: str = "", error: str | None = None) -> None:
-        self.event_id += 1
-        self.event = {
-            "id": self.event_id,
-            "phase": phase,
-            "transcript": transcript,
-            "response_text": response_text,
-            "error": error,
-        }
+    def _current(self, generation: int) -> bool:
+        return self.enabled and generation == self._generation and not self._stop.is_set()
 
-    def complete_turn(self, result: dict[str, Any] | None = None, error: str | None = None) -> None:
+    def _set_state(self, state: str, generation: int) -> None:
+        with self._lifecycle_lock:
+            if self._current(generation):
+                self.state = state
+
+    def _release_busy(self, generation: int) -> None:
+        with self._lifecycle_lock:
+            if self._busy_generation == generation:
+                self._busy_generation = None
+                if self._busy.locked():
+                    self._busy.release()
+
+    def _acquire_busy(self, generation: int) -> bool:
+        with self._lifecycle_lock:
+            if not self._current(generation) or not self._busy.acquire(blocking=False):
+                return False
+            self._busy_generation = generation
+            return True
+
+    def _publish(self, phase: str, *, transcript: str = "", response_text: str = "", error: str | None = None,
+                 generation: int | None = None) -> None:
+        with self._lifecycle_lock:
+            if generation is not None and not self._current(generation):
+                return
+            self.event_id += 1
+            self.event = {
+                "id": self.event_id,
+                "phase": phase,
+                "transcript": transcript,
+                "response_text": response_text,
+                "error": error,
+            }
+
+    def complete_turn(self, result: dict[str, Any] | None = None, error: str | None = None,
+                      *, generation: int | None = None) -> None:
         """Publish the completed agent response and release the listener for the next wake."""
-        response = str((result or {}).get("response_text") or "")
-        transcript = str((result or {}).get("transcript") or self.last_transcript or "")
-        errors = (result or {}).get("errors") or []
-        detail = error or ("; ".join(map(str, errors)) if errors else None)
-        self.last_error = detail
-        self.state = "listening" if self.enabled else "idle"
-        self._publish("error" if error else "success", transcript=transcript, response_text=response, error=detail)
-        if self._busy.locked():
-            self._busy.release()
+        generation = self._turn_generation.get() if generation is None else generation
+        if generation is None:
+            generation = self._generation
+        with self._lifecycle_lock:
+            if not self._current(generation):
+                return
+            response = str((result or {}).get("response_text") or "")
+            transcript = str((result or {}).get("transcript") or self.last_transcript or "")
+            errors = (result or {}).get("errors") or []
+            detail = error or ("; ".join(map(str, errors)) if errors else None)
+            self.last_error = detail
+            self.state = "listening"
+            self._publish("error" if error else "success", transcript=transcript, response_text=response, error=detail,
+                          generation=generation)
+            self._release_busy(generation)
 
-    def _dispatch(self, text: str) -> None:
-        self.last_transcript = text
-        self.last_wake_at = time.time()
-        self.state = "processing"
-        self._publish("processing", transcript=text)
+    def _dispatch(self, text: str, generation: int) -> None:
+        if not self._current(generation):
+            self._release_busy(generation)
+            return
+        with self._lifecycle_lock:
+            if not self._current(generation):
+                return
+            self.last_transcript = text
+            self.last_wake_at = time.time()
+            self.state = "processing"
+            self._publish("processing", transcript=text, generation=generation)
         if self.on_transcript is None:
-            self.complete_turn({"transcript": text, "response_text": text})
+            self.complete_turn({"transcript": text, "response_text": text}, generation=generation)
             return
         res = self.on_transcript(text)
+        if not self._current(generation):
+            if asyncio.iscoroutine(res):
+                res.close()
+            return
         if asyncio.iscoroutine(res) and self._loop is not None:
-            future = asyncio.run_coroutine_threadsafe(res, self._loop)
-
-            def report_failure(done: Any) -> None:
+            async def run_current_turn() -> None:
+                token = self._turn_generation.set(generation)
                 try:
-                    done.result()
+                    if self._current(generation):
+                        await res
+                    else:
+                        res.close()
                 except Exception as exc:  # noqa: BLE001
-                    logger.error("Voice command pipeline failed: %s", exc, exc_info=(type(exc), exc, exc.__traceback__))
+                    logger.exception("Voice command pipeline failed")
                     self.complete_turn(error=str(exc))
+                finally:
+                    self._turn_generation.reset(token)
 
-            future.add_done_callback(report_failure)
+            asyncio.run_coroutine_threadsafe(run_current_turn(), self._loop)
         elif asyncio.iscoroutine(res):
             res.close()
-            self.complete_turn(error="Voice command event loop is unavailable.")
+            self.complete_turn(error="Voice command event loop is unavailable.", generation=generation)
         elif res is not None:
-            self.complete_turn(res if isinstance(res, dict) else {"transcript": text, "response_text": str(res)})
+            self.complete_turn(res if isinstance(res, dict) else {"transcript": text, "response_text": str(res)},
+                               generation=generation)
         else:
-            self.complete_turn({"transcript": text, "response_text": ""})
+            self.complete_turn({"transcript": text, "response_text": ""}, generation=generation)
 
-    def _wake_loop(self, stop: threading.Event) -> None:
+    def _run_wake_loop(self, stop: threading.Event, generation: int, capture_requested: threading.Event) -> None:
+        try:
+            self._wake_loop(stop, generation, capture_requested)
+        finally:
+            with self._lifecycle_lock:
+                if generation == self._generation:
+                    self.enabled = False
+                    self.state = "error" if self.last_error else "idle"
+
+    def _wake_loop(self, stop: threading.Event, generation: int, capture_requested: threading.Event) -> None:
         try:
             import sounddevice as sd
         except Exception as exc:  # noqa: BLE001
-            self.last_error = str(exc)
-            self.state = "error"
-            self._publish("error", error=f"Audio input unavailable: {exc}")
-            logger.exception("Audio input module unavailable")
+            if self._current(generation):
+                self.last_error = str(exc)
+                self._set_state("error", generation)
+                self._publish("error", error=f"Audio input unavailable: {exc}", generation=generation)
+                logger.exception("Audio input module unavailable")
             return
 
         detector: WakeWord | None = None
@@ -193,19 +274,21 @@ class VoiceListener:
                 logger.info("WakeWord ONNX not loaded (%s); using SpeechGate + 'Hey %s' check", exc, self.wake_name)
 
         gate = SpeechGate()
-        self.state = "listening"
+        self._set_state("listening", generation)
         logger.info("Continuous listening started (wake_name=%s, any_speech=%s)", self.wake_name, self.any_speech)
         while not stop.is_set():
             try:
+                if not self._current(generation):
+                    return
                 with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
                     if self.state == "error":
                         self.state = "listening"
                         self.last_error = None
-                        self._publish("idle", transcript="")
+                        self._publish("idle", transcript="", generation=generation)
                     while not stop.is_set():
-                        if self._capture_requested.is_set():
-                            self._capture_requested.clear()
-                            self._listen_utterance(stop, mic)
+                        if capture_requested.is_set():
+                            capture_requested.clear()
+                            self._listen_utterance(stop, mic, generation)
                             continue
                         data, _ = mic.read(CHUNK)
                         chunk = bytes(data)
@@ -221,90 +304,104 @@ class VoiceListener:
                                 logger.info("Wake word heard (%.2f)", score)
                                 gate.reset()
                                 self._quiet_until = now + 3.0
-                                self._on_wake()
+                                self._on_wake(generation)
                                 continue
                         if not self.any_speech or self._hearing.locked():
                             continue
                         pcm = gate.feed(chunk)
                         if pcm:
-                            threading.Thread(target=self._consider, args=(pcm,), daemon=True).start()
+                            threading.Thread(target=self._consider, args=(pcm, generation), daemon=True).start()
             except Exception as exc:  # noqa: BLE001
+                if not self._current(generation):
+                    return
                 self.last_error = str(exc)
                 self.state = "error"
                 logger.warning("Microphone unavailable (%s); retrying in 3s", exc)
-                self._publish("error", error=str(exc))
+                self._publish("error", error=str(exc), generation=generation)
                 stop.wait(3)
 
-    def _consider(self, pcm: bytes) -> None:
-        if not self._hearing.acquire(blocking=False):
+    def _consider(self, pcm: bytes, generation: int | None = None) -> None:
+        generation = self._generation if generation is None else generation
+        if not self._current(generation) or not self._hearing.acquire(blocking=False):
             return
         try:
             if not self.stt.ready:
                 return
-            self.state = "transcribing"
+            self._set_state("transcribing", generation)
             res = self.stt.transcribe_pcm(pcm, strip_name=False)
+            if not self._current(generation):
+                return
             raw = res.text
             if raw:
                 logger.debug("SpeechGate heard: %r", raw)
             if not raw or not addressed(raw, wake_name=self.wake_name):
-                self.state = "listening"
+                if not self._busy.locked():
+                    self._set_state("listening", generation)
                 return
             if self._busy.locked():
-                self.state = "listening"
                 return
             logger.info("Woken by speech naming %s: %s", self.wake_name, raw)
             self._quiet_until = time.monotonic() + 3.0
             request = clean_transcript(raw, strip_name=True, wake_name=self.wake_name)
             if len(request.split()) >= 2:
-                if not self._busy.acquire(blocking=False):
-                    self.state = "listening"
+                if not self._acquire_busy(generation):
+                    self._set_state("listening", generation)
                     return
-                self._dispatch(request)
+                self._dispatch(request, generation)
             else:
-                self._on_wake()
+                self._on_wake(generation)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = str(exc)
-            logger.exception("SpeechGate consideration failed")
-            self.state = "listening"
+            if self._current(generation):
+                self.last_error = str(exc)
+                logger.exception("SpeechGate consideration failed")
+                self._set_state("listening", generation)
+                self._publish("error", error=str(exc), generation=generation)
+                self._release_busy(generation)
         finally:
             self._hearing.release()
 
-    def _on_wake(self) -> None:
-        if not self._busy.acquire(blocking=False):
-            return
-        self.last_transcript = "Listening..."
-        self.last_wake_at = time.time()
-        self.state = "listening_utterance"
-        self._publish("listening", transcript="Listening...")
-        self._capture_requested.set()
-
-    def _listen_utterance(self, stop: threading.Event, stream: Any | None) -> None:
-        try:
-            self.state = "listening_utterance"
-            pcm = record_utterance(stop, stream=stream, block=CHUNK)
-            if not pcm:
-                self.state = "listening" if self.enabled else "idle"
-                self._publish(self.state, transcript="")
-                if self._busy.locked():
-                    self._busy.release()
+    def _on_wake(self, generation: int) -> None:
+        with self._lifecycle_lock:
+            if not self._acquire_busy(generation):
                 return
-            self.state = "transcribing"
-            self._publish("transcribing", transcript="Transcribing...")
+            self.last_transcript = "Listening..."
+            self.last_wake_at = time.time()
+            self.state = "listening_utterance"
+            self._publish("listening", transcript="Listening...", generation=generation)
+            self._capture_requested.set()
+
+    def _listen_utterance(self, stop: threading.Event, stream: Any | None, generation: int | None = None) -> None:
+        generation = self._generation if generation is None else generation
+        try:
+            if not self._current(generation):
+                return
+            self._set_state("listening_utterance", generation)
+            pcm = record_utterance(stop, stream=stream, block=CHUNK)
+            if not self._current(generation):
+                return
+            if not pcm:
+                self._set_state("listening", generation)
+                self._publish("idle", transcript="", generation=generation)
+                self._release_busy(generation)
+                return
+            self._set_state("transcribing", generation)
+            self._publish("transcribing", transcript="Transcribing...", generation=generation)
             res = self.stt.transcribe_pcm(pcm, strip_name=True)
+            if not self._current(generation):
+                return
             if res.text:
-                self._dispatch(res.text)
+                self._dispatch(res.text, generation)
             else:
-                self.state = "listening" if self.enabled else "idle"
-                self._publish(self.state, transcript="")
-                if self._busy.locked():
-                    self._busy.release()
+                self._set_state("listening", generation)
+                self._publish("idle", transcript="", generation=generation)
+                self._release_busy(generation)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = str(exc)
-            logger.exception("Utterance capture failed")
-            self.state = "listening" if self.enabled else "idle"
-            self._publish("error", error=str(exc))
-            if self._busy.locked():
-                self._busy.release()
+            if self._current(generation):
+                self.last_error = str(exc)
+                logger.exception("Utterance capture failed")
+                self._set_state("listening", generation)
+                self._publish("error", error=str(exc), generation=generation)
+            self._release_busy(generation)
         finally:
             if not self._busy.locked():
-                self.state = "listening" if self.enabled else "idle"
+                self._set_state("listening", generation)

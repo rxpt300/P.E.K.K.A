@@ -17,18 +17,24 @@ import time
 from typing import Any
 
 import cv2
-import mss
 import numpy as np
 import pyautogui
 from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
+
+from engine.vision.capture import (
+    capture_primary_rgb,
+    physical_pixels,
+    screenshot_point,
+    validate_desktop_point,
+)
 
 logger = logging.getLogger("pekka.vision")
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.05
 
-_ocr_lock = threading.Lock()
+_ocr_lock = threading.RLock()
 _ocr_engine: RapidOCR | None = None
 
 
@@ -58,22 +64,17 @@ def warm_vision() -> None:
 
 def capture_screen() -> tuple[bytes, int, int]:
     """Capture the primary monitor and return (PNG bytes, width, height)."""
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        raw = sct.grab(monitor)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue(), img.width, img.height
+    rgb, _ = capture_primary_rgb()
+    img = Image.fromarray(rgb)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue(), img.width, img.height
 
 
 def capture_screen_array() -> tuple[np.ndarray, int, int]:
     """Capture the primary monitor as an RGB numpy array plus dimensions."""
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        raw = sct.grab(monitor)
-        img = np.array(raw)[:, :, :3][:, :, ::-1]
-        return img, img.shape[1], img.shape[0]
+    img, _ = capture_primary_rgb()
+    return img, img.shape[1], img.shape[0]
 
 
 def screenshot_base64() -> tuple[str, int, int]:
@@ -87,11 +88,13 @@ def run_ocr(image: np.ndarray | None = None) -> list[dict[str, Any]]:
     if image is None:
         image, _, _ = capture_screen_array()
 
-    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    enhanced = cv2.convertScaleAbs(gray, alpha=1.2, beta=10)
-
-    ocr = _get_ocr()
-    result, _ = ocr(enhanced)
+    if image.ndim != 3 or image.shape[2] != 3 or not image.size:
+        raise ValueError("OCR requires a nonempty RGB image.")
+    # RapidOCR treats ndarray input as BGR. Preserve colour instead of applying
+    # destructive contrast enhancement, and serialize its mutable predictor state.
+    bgr = cv2.cvtColor(np.ascontiguousarray(image), cv2.COLOR_RGB2BGR)
+    with _ocr_lock:
+        result, _ = _get_ocr()(bgr)
 
     items: list[dict[str, Any]] = []
     if not result:
@@ -110,8 +113,20 @@ def run_ocr(image: np.ndarray | None = None) -> list[dict[str, Any]]:
                 "center": [int((x1 + x2) / 2), int((y1 + y2) / 2)],
             }
         )
-    items.sort(key=lambda it: (it["box"][1] // 12, it["box"][0]))
-    return items
+    # Group by relative vertical overlap, not fixed 12px bins which split a
+    # single line when neighbouring words straddle a bin boundary.
+    rows: list[list[dict[str, Any]]] = []
+    for item in sorted(items, key=lambda it: (it["box"][1], it["box"][0])):
+        top, bottom = item["box"][1], item["box"][3]
+        for row in rows:
+            anchor = row[0]["box"]
+            overlap = min(bottom, anchor[3]) - max(top, anchor[1])
+            if overlap > 0 and overlap >= min(bottom - top, anchor[3] - anchor[1]) * 0.5:
+                row.append(item)
+                break
+        else:
+            rows.append([item])
+    return [item for row in rows for item in sorted(row, key=lambda it: it["box"][0])]
 
 
 def read_screen_text(image: np.ndarray | None = None) -> str:
@@ -126,8 +141,10 @@ def find_text_on_screen(
     exact: bool = False,
 ) -> dict[str, Any] | None:
     """Find the first visible element whose text matches `query`."""
-    items = run_ocr(image)
     q = query.strip().lower()
+    if not q:
+        return None
+    items = run_ocr(image)
     for it in items:
         if it["text"].strip().lower() == q:
             return it
@@ -140,11 +157,8 @@ def find_text_on_screen(
 
 def snapshot() -> np.ndarray:
     """Tiny greyscale thumbnail of the screen for before/after comparison."""
-    with mss.mss() as sct:
-        monitor = sct.monitors[1]
-        raw = sct.grab(monitor)
-        img = np.array(raw)[:, :, :3]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    img, _, _ = capture_screen_array()
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     return cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA)
 
 
@@ -158,6 +172,7 @@ def screen_changed(before: np.ndarray, after: np.ndarray | None = None, threshol
     return bool((diff > 40).any())
 
 
+@physical_pixels()
 def click_text_on_screen(
     query: str,
     button: str = "left",
@@ -166,11 +181,20 @@ def click_text_on_screen(
     window: str = "",
 ) -> dict[str, Any]:
     """Find text via Windows UI Automation first, then RapidOCR, and click it with change detection."""
+    if not query.strip():
+        return {"success": False, "message": "A nonempty text target is required."}
+    # Resolve once so UIA and OCR cannot silently operate on different windows.
+    from engine.vision.uia import capture_window_image, resolve_window
+
+    target = resolve_window(window)
+    if target is None:
+        return {"success": False, "message": f"Window '{window or 'foreground'}' not found."}
+    window = target["title"]
     before = snapshot()
     try:
         from engine.vision.uia import uia_click_text
 
-        uia_hit = uia_click_text(query, window=window, button=button, double=double)
+        uia_hit = uia_click_text(query, window=window, button=button, double=double, exact=exact, target_window=target)
     except Exception:  # noqa: BLE001
         uia_hit = None
     if uia_hit is not None:
@@ -181,13 +205,18 @@ def click_text_on_screen(
             uia_hit["note"] = "Nothing visibly changed after the UIA action. Verify with read_screen."
         return uia_hit
 
-    hit = find_text_on_screen(query, exact=exact)
+    try:
+        image, (left, top), _ = capture_window_image(window, target_window=target)
+    except (ValueError, RuntimeError) as exc:
+        return {"success": False, "message": str(exc)}
+    hit = find_text_on_screen(query, image=image, exact=exact)
     if hit is None:
-        items = run_ocr()
+        items = run_ocr(image)
         visible = "; ".join(it["text"] for it in items[:20])
         return {"success": False, "message": f"'{query}' not found on screen. Visible text: {visible}"}
-    cx, cy = hit["center"]
+    cx, cy = hit["center"][0] + left, hit["center"][1] + top
     try:
+        validate_desktop_point(cx, cy)
         if double:
             pyautogui.doubleClick(cx, cy)
         elif button == "right":
@@ -211,12 +240,10 @@ def click_text_on_screen(
 
 
 def _scale_point(x: int, y: int, src_w: int, src_h: int) -> tuple[int, int]:
-    screen_w, screen_h = pyautogui.size()
-    if src_w <= 0 or src_h <= 0:
-        return x, y
-    return int(x * (screen_w / src_w)), int(y * (screen_h / src_h))
+    return screenshot_point(x, y, src_w, src_h)
 
 
+@physical_pixels()
 def execute_action(action: dict[str, Any]) -> dict[str, Any]:
     """Execute a desktop action dict (UIA, OCR, mouse, keyboard, window, or folder control)."""
     kind = str(action.get("action", "")).lower().strip()
@@ -231,9 +258,11 @@ def execute_action(action: dict[str, Any]) -> dict[str, Any]:
                     window=str(action.get("window", "")),
                 )
             if "x" in action and "y" in action:
-                rx, ry = _scale_point(int(action["x"]), int(action["y"]), int(action.get("src_w") or 0), int(action.get("src_h") or 0))
+                rx, ry = _scale_point(action["x"], action["y"], action.get("src_w", 0), action.get("src_h", 0))
+            elif "x" in action or "y" in action:
+                return {"success": False, "message": "Both x and y are required."}
             else:
-                rx, ry = pyautogui.position()
+                rx, ry = validate_desktop_point(*pyautogui.position())
             before = snapshot()
             if kind == "click":
                 pyautogui.click(rx, ry)
@@ -399,8 +428,10 @@ def execute_action(action: dict[str, Any]) -> dict[str, Any]:
             return system_status()
 
         if kind == "mouse_drag":
-            x1, y1 = _scale_point(int(action.get("x1", 0)), int(action.get("y1", 0)), int(action.get("src_w") or 0), int(action.get("src_h") or 0))
-            x2, y2 = _scale_point(int(action.get("x2", 0)), int(action.get("y2", 0)), int(action.get("src_w") or 0), int(action.get("src_h") or 0))
+            if not all(key in action for key in ("x1", "y1", "x2", "y2")):
+                return {"success": False, "message": "Drag requires x1, y1, x2 and y2."}
+            x1, y1 = _scale_point(action["x1"], action["y1"], action.get("src_w", 0), action.get("src_h", 0))
+            x2, y2 = _scale_point(action["x2"], action["y2"], action.get("src_w", 0), action.get("src_h", 0))
             pyautogui.moveTo(x1, y1, duration=0.1)
             pyautogui.dragTo(x2, y2, duration=0.25, button="left")
             return {"success": True, "message": f"dragged from ({x1},{y1}) to ({x2},{y2})"}
@@ -430,9 +461,11 @@ def execute_action(action: dict[str, Any]) -> dict[str, Any]:
 
         if kind == "move":
             if "x" in action and "y" in action:
-                rx, ry = _scale_point(int(action["x"]), int(action["y"]), int(action.get("src_w") or 0), int(action.get("src_h") or 0))
+                rx, ry = _scale_point(action["x"], action["y"], action.get("src_w", 0), action.get("src_h", 0))
+            elif "x" in action or "y" in action:
+                return {"success": False, "message": "Both x and y are required."}
             else:
-                rx, ry = pyautogui.position()
+                rx, ry = validate_desktop_point(*pyautogui.position())
             pyautogui.moveTo(rx, ry, duration=0.15)
             return {"success": True, "message": f"moved to ({rx},{ry})"}
 

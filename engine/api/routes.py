@@ -296,7 +296,9 @@ async def voice_mode_set(request: Request) -> dict:
         body = await request.json()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
-    mode = str((body or {}).get("mode") or "auto")
+    if not isinstance(body, dict) or body.get("mode") not in ("offline", "auto"):
+        raise HTTPException(status_code=400, detail="mode must be 'offline' or 'auto'")
+    mode = body["mode"]
     pipeline = request.app.state.pekka_pipeline
     selected = pipeline.set_mode(mode)
     if selected == "offline" and pipeline.live and pipeline.live.active:
@@ -312,6 +314,8 @@ async def voice_live_start(request: Request) -> dict:
     live = getattr(request.app.state, "live_voice", None) or pipeline.live
     if live is None:
         raise HTTPException(status_code=503, detail="Live voice is not initialized.")
+    if not pipeline.gemini.configured:
+        raise HTTPException(status_code=403, detail="Gemini Live requires explicit auto mode and a configured API key.")
     if listener and listener.enabled:
         listener.stop()
     try:
