@@ -20,7 +20,12 @@ def load_routes():
         setattr(vision, name, Mock())
     spec = importlib.util.spec_from_file_location("api_routes_under_test", Path(__file__).parents[1] / "engine/api/routes.py")
     routes = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"engine.speech.stt_service": speech, "engine.vision.service": vision}):
+    with patch.dict(sys.modules, {
+        "cv2": types.ModuleType("cv2"),
+        "numpy": types.ModuleType("numpy"),
+        "engine.speech.stt_service": speech,
+        "engine.vision.service": vision,
+    }):
         spec.loader.exec_module(routes)
     return routes
 

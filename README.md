@@ -28,10 +28,13 @@ enable Gemini. Gemini Live also requires explicit `auto` mode and a key.
 You can change the mode during a session with a local PowerShell request:
 
 ```powershell
+# run.ps1 creates this private local key automatically.
+$keyPath = Join-Path $env:LOCALAPPDATA 'Pekka\control-token'
+$headers = @{ Authorization = "Bearer $([System.IO.File]::ReadAllText($keyPath).Trim())" }
 # Optional cloud mode: sends data to Gemini. Requires a configured key.
-Invoke-RestMethod http://127.0.0.1:8000/api/voice/mode -Method Post -ContentType 'application/json' -Body '{"mode":"auto"}'
+Invoke-RestMethod http://127.0.0.1:8000/api/voice/mode -Headers $headers -Method Post -ContentType 'application/json' -Body '{"mode":"auto"}'
 # Return to local processing.
-Invoke-RestMethod http://127.0.0.1:8000/api/voice/mode -Method Post -ContentType 'application/json' -Body '{"mode":"offline"}'
+Invoke-RestMethod http://127.0.0.1:8000/api/voice/mode -Headers $headers -Method Post -ContentType 'application/json' -Body '{"mode":"offline"}'
 ```
 
 Mode changes through the API apply to the current backend process. Set the
@@ -40,8 +43,34 @@ still need internet. Cache the speech, Ollama, OCR, and TTS models before the
 offline demonstration. Set `PEKKA_PARAKEET_OFFLINE_ONLY=true` to prevent Parakeet
 from attempting a download at runtime. Keep the local LLM URL on loopback.
 
-Keep the backend bound to `127.0.0.1`. Do not expose its desktop-control API to
-the network. The API is not a remote-control service with authenticated users.
+## Automatic local authentication
+
+Start the Windows desktop app with `run.ps1`. The launcher creates a random key
+under `%LOCALAPPDATA%\Pekka\control-token` with a user-only directory ACL. The
+launcher reuses the key for later launches. The backend and the native app
+inherit the key through `PEKKA_CONTROL_TOKEN`. The native app supplies the key
+automatically, without a login dialog or a key in the frontend bundle.
+
+All `/api` endpoints require a bearer key. Missing or invalid backend key
+configuration disables API access. The direct `/api/act` endpoint also uses
+the voice permission policy; authentication does not approve a sensitive action.
+The local health endpoint does not require a key.
+
+Keep the backend bound to `127.0.0.1`. Requests must use a loopback client,
+loopback Host, and a known local app Origin when an Origin is present. Do not
+expose this controller through a tunnel or on the network. This is local app
+authentication, not a supported multi-user remote-control service.
+
+Browser development is separate from normal desktop use. Set the same private
+`PEKKA_CONTROL_TOKEN` for a manually launched backend. Open the UI at
+`http://localhost:3000` or `http://127.0.0.1:3000`. Enter the key in the browser's
+local-development prompt. The page keeps the key in memory only. Reload after
+a cancelled or incorrect entry. Never put the key in a `NEXT_PUBLIC_*` variable,
+URL, source file, screenshot, or issue report.
+
+Stop an old unauthenticated backend before the first updated launch. If you
+remove or replace the private key file, stop the backend and the app before
+you start them again. `smoke_test.ps1` reads the private key automatically.
 
 ## Windows 11 screen and interaction checks
 
@@ -80,6 +109,7 @@ Parakeet weights are cached under `engine\.cache\parakeet`; Faster-Whisper is th
 - Frontend lint: `pnpm lint`
 - Device-independent regressions: `python -m pytest -q tests`
 - Frontend interaction regressions: `node --test tests/voice_lifecycle.test.cjs`
+- Client authentication regressions: `node --test tests/control_auth.test.cjs`
 
 Install `pytest` in the backend virtual environment before the Python tests.
 Mocked regressions do not replace native Windows microphone, WebView2, DPI,

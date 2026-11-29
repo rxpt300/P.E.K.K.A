@@ -75,7 +75,7 @@ function load(relative, names, globals = {}) {
     .replace(/^import[\s\S]*?;\s*/gm, "")
     .replace(/^export /gm, "");
   const context = { module: { exports: {} }, process, console, AbortController, Error, TypeError,
-    Blob, FormData, ...globals };
+    Blob, FormData, URL, getControlHeaders: async () => ({ Authorization: "Bearer isolated-test-placeholder-not-a-real-key" }), ...globals };
   vm.runInNewContext(`${source}\nmodule.exports = { ${names.join(",")} };`, context, { filename: relative });
   return context.module.exports;
 }
@@ -268,7 +268,7 @@ test("listener HTTP timeout is bounded, displayed, and never retried", async () 
       }));
     },
   });
-  const pending = api.startVoiceListener(); timers.fire(2500);
+  const pending = api.startVoiceListener(); await flush(); timers.fire(2500);
   await assert.rejects(pending, /Microphone listener request timed out or was cancelled/);
   assert.equal(requests, 1);
   assert.equal(timers.timeouts.size, 0);

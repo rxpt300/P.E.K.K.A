@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api.routes import router
+from engine.api.security import ALLOWED_ORIGINS, LocalControlMiddleware, is_loopback_bind_host, load_control_token
 from engine.config import load_config
 from engine.speech.stt_service import OfflineSTTService
 from engine.vision.service import warm_vision
@@ -108,20 +109,32 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     config = load_config()
+    if not is_loopback_bind_host(config.host):
+        raise RuntimeError("P.E.K.K.A backend must bind to localhost or a loopback address.")
     app = FastAPI(
         title="P.E.K.K.A Speech Engine",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.state.config = config
+    # Capture the launcher value once. There is intentionally no HTTP endpoint
+    # for reading, rotating, or bootstrapping this local capability token.
+    control_token = load_control_token()
+    app.state.control_token_configured = control_token is not None
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(config.cors_origins),
+        allow_origins=list(ALLOWED_ORIGINS),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=["Authorization", "Content-Type"],
     )
+    # Add after CORS so this boundary is outermost and validates preflight
+    # requests before CORS can answer them.
+    app.add_middleware(LocalControlMiddleware, control_token=control_token)
 
     app.include_router(router)
     return app
