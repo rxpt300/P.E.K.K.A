@@ -200,6 +200,46 @@ export function usePekkaState({
   const listenerRestoreRef = useRef(null);
   const activationInFlightRef = useRef(false);
 
+  const restoreVoiceListener = useCallback((lease = listenerLeaseRef.current, knownStatus = null) => {
+    if (!lease || lease.restored) return;
+    lease.restoreRequested = true;
+    if (lease.stopPending || listenerRestoreRef.current) return;
+    const pending = (async () => {
+      const voiceStatus = knownStatus || await getVoiceStatus();
+      if (!isMountedRef.current || listenerLeaseRef.current !== lease) return;
+      const listener = voiceStatus?.listener;
+      if (!listener || voiceStatus.live?.active || typeof listener.enabled !== "boolean") {
+        lease.waitingForRelease = true;
+        return;
+      }
+      if (!listener.enabled) {
+        if (listener.thread_alive !== false) {
+          lease.waitingForRelease = true;
+          return;
+        }
+        lease.paused = true;
+        lease.waitingForRelease = false;
+        if (lease.wasEnabled) await startVoiceListener();
+      }
+      // Either the original listener is already enabled or its verified pause
+      // was restored. Keep the obligation until one of those is confirmed.
+      lease.restored = true;
+      if (listenerLeaseRef.current === lease) listenerLeaseRef.current = null;
+    })()
+      .catch((error) => {
+        lease.waitingForRelease = false;
+        if (!isMountedRef.current || manualSessionRef.current) return;
+        const sessionId = ++activeSessionIdRef.current;
+        dispatch({ type: "LISTENER_UPDATE", sessionId, event: {
+          phase: "error", error: error?.message || "Could not resume Pekka listening.",
+        } });
+      })
+      .finally(() => {
+        if (listenerRestoreRef.current === pending) listenerRestoreRef.current = null;
+      });
+    listenerRestoreRef.current = pending;
+  }, []);
+
   useEffect(() => {
     if (!backendHealth.ready) return undefined;
     let active = true;
@@ -209,6 +249,11 @@ export function usePekkaState({
       const vs = await getVoiceStatus();
       const listener = vs?.listener;
       if (active && vs) {
+        const lease = listenerLeaseRef.current;
+        if (!manualSessionRef.current && !activationInFlightRef.current &&
+            lease?.restoreRequested && lease.waitingForRelease) {
+          restoreVoiceListener(lease, vs);
+        }
         const diagnosticsKey = JSON.stringify({
           listener: vs.listener && {
             enabled: vs.listener.enabled,
@@ -241,7 +286,7 @@ export function usePekkaState({
             statusPollActiveRef.current = false;
             return;
           }
-          const armedOnly = event.phase === "listening" && listener.state !== "listening_utterance";
+          const armedOnly = !vs.live?.active && event.phase === "listening" && listener.state !== "listening_utterance";
           const currentEvent = armedOnly ? { ...event, phase: "idle" } : event;
           listenerSessionRef.current = Boolean(
             (listener.enabled || vs.live?.active) &&
@@ -266,7 +311,7 @@ export function usePekkaState({
       active = false;
       window.clearInterval(timer);
     };
-  }, [backendHealth.ready, successHoldMs]);
+  }, [backendHealth.ready, restoreVoiceListener, successHoldMs]);
 
   useEffect(() => {
     onTranscriptRef.current = onTranscript;
@@ -306,29 +351,6 @@ export function usePekkaState({
     }, delayMs);
     timersRef.current.add(timerId);
     return timerId;
-  }, []);
-
-  const restoreVoiceListener = useCallback((lease = listenerLeaseRef.current) => {
-    if (!lease || lease.restored) return;
-    lease.restoreRequested = true;
-    // Cancellation can happen while the bounded stop request is still pending.
-    // The acquisition path will restore only after it knows the mic was released.
-    if (!lease.paused) return;
-    lease.restored = true;
-    if (listenerLeaseRef.current === lease) listenerLeaseRef.current = null;
-    if (!lease.wasEnabled || !isMountedRef.current) return;
-    const pending = startVoiceListener()
-      .catch((error) => {
-        if (!isMountedRef.current || manualSessionRef.current) return;
-        const sessionId = ++activeSessionIdRef.current;
-        dispatch({ type: "LISTENER_UPDATE", sessionId, event: {
-          phase: "error", error: error?.message || "Could not resume Pekka listening.",
-        } });
-      })
-      .finally(() => {
-        if (listenerRestoreRef.current === pending) listenerRestoreRef.current = null;
-      });
-    listenerRestoreRef.current = pending;
   }, []);
 
   const scheduleHealthPoll = useCallback((delayMs) => {
@@ -402,8 +424,10 @@ export function usePekkaState({
         return;
       }
 
-      lastAudioBlobRef.current = audioBlob;
-      setHasRetryBlob(true);
+      // Once sent to the agent, the recording may have caused side effects even
+      // if the response is lost. Do not retain it as an action replay button.
+      lastAudioBlobRef.current = null;
+      setHasRetryBlob(false);
       dispatch({
         type: "START_EXECUTING",
         sessionId: targetSessionId,
@@ -437,6 +461,14 @@ export function usePekkaState({
         }));
 
         const finalText = result.responseText || result.text || "No speech detected.";
+        if (result.success === false) {
+          dispatch({
+            type: "SET_ERROR",
+            sessionId: targetSessionId,
+            message: result.responseText || result.toolResult?.error || result.permission?.reason || "Voice command failed.",
+          });
+          return;
+        }
         dispatch({
           type: "MARK_SUCCESS",
           sessionId: targetSessionId,
@@ -485,8 +517,7 @@ export function usePekkaState({
     const targetSessionId = activeSessionIdRef.current + 1;
     activeSessionIdRef.current = targetSessionId;
     dispatch({ type: "ACTIVATE", sessionId: targetSessionId });
-    const lease = { wasEnabled: false, paused: false, restored: false, restoreRequested: false };
-    listenerLeaseRef.current = lease;
+    let lease;
 
     try {
       manualSessionRef.current = true;
@@ -498,12 +529,33 @@ export function usePekkaState({
       if (!voiceStatus?.listener) {
         throw new Error("Could not verify microphone listener state. Check the speech engine and retry.");
       }
-      lease.wasEnabled = Boolean(voiceStatus.listener.enabled);
-      await stopVoiceListener();
+      if (voiceStatus.live?.active) {
+        throw new Error("Gemini Live owns the microphone. Stop Live voice before starting a manual recording.");
+      }
+      // Reuse an unresolved lease: a failed stop can disable the listener before
+      // reporting its still-live thread. A new turn must not erase prior opt-in.
+      if (!listenerLeaseRef.current || listenerLeaseRef.current.restored) {
+        listenerLeaseRef.current = { wasEnabled: false, paused: false, restored: false };
+      }
+      listenerLeaseRef.current.wasEnabled ||= Boolean(voiceStatus.listener.enabled);
+      listenerLeaseRef.current.restoreRequested = false;
+      listenerLeaseRef.current.waitingForRelease = false;
+      listenerLeaseRef.current.stopPending = true;
+      lease = listenerLeaseRef.current;
+      try {
+        await stopVoiceListener();
+      } finally {
+        lease.stopPending = false;
+      }
       lease.paused = true;
       if (activeSessionIdRef.current !== targetSessionId || lease.restoreRequested) {
         restoreVoiceListener(lease);
         return;
+      }
+      const handoff = await getVoiceStatus();
+      if (activeSessionIdRef.current !== targetSessionId) return;
+      if (!handoff?.listener || handoff.listener.enabled || handoff.listener.thread_alive !== false || handoff.live?.active) {
+        throw new Error("Microphone ownership is not released. Stop Live voice or wait for the listener, then retry.");
       }
       const started = await startRecording();
       isStartingMicRef.current = false;
@@ -536,6 +588,7 @@ export function usePekkaState({
       });
     } finally {
       activationInFlightRef.current = false;
+      if (lease?.restoreRequested && !manualSessionRef.current) restoreVoiceListener(lease);
     }
   }, [cleanupAudioResources, clearAllTimers, restoreVoiceListener, startRecording]);
 

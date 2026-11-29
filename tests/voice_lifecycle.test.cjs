@@ -83,10 +83,11 @@ function load(relative, names, globals = {}) {
 async function stateFixture(enabled = false, overrides = {}) {
   const hooks = hookRuntime(), timers = clock();
   const calls = { start: 0, stop: 0, record: 0, cleanup: 0, agent: 0 };
-  const listener = { enabled, state: "listening", event: { id: 0, phase: "idle" } };
+  const listener = { enabled, thread_alive: false, state: "listening", event: { id: 0, phase: "idle" } };
+  const live = { active: false };
   const deps = {
     checkBackendHealth: async () => ({ ready: true, reachable: true }),
-    getVoiceStatus: async () => ({ listener: { ...listener } }),
+    getVoiceStatus: async () => ({ listener: { ...listener }, live: { ...live } }),
     startVoiceListener: async () => { calls.start++; listener.enabled = true; return listener; },
     stopVoiceListener: async () => { calls.stop++; listener.enabled = false; return listener; },
     runVoiceAgentBlob: async () => { calls.agent++; return { text: "hello", responseText: "Done" }; },
@@ -102,7 +103,7 @@ async function stateFixture(enabled = false, overrides = {}) {
   let current;
   const render = () => (current = hooks.render(() => usePekkaState()));
   render(); await flush(); render();
-  return { calls, timers, listener, render, get current() { return current; },
+  return { calls, timers, listener, live, render, get current() { return current; },
     async poll() { for (const fn of timers.intervals.values()) await fn(); render(); },
   };
 }
@@ -136,6 +137,7 @@ test("cancel during listener stop waits for release before restoring", async () 
   const activation = f.current.activate(); await flush(); f.render();
   f.current.cancel();
   assert.equal(f.calls.start, 0);
+  f.listener.enabled = false;
   stopped.resolve({ enabled: false }); await activation; await flush(); f.render();
   assert.equal(f.calls.start, 1);
   assert.equal(f.calls.record, 0);
@@ -284,4 +286,137 @@ test("listener HTTP details and incomplete handoffs surface as errors", async ()
     await assert.rejects(api.stopVoiceListener(), expected);
     assert.equal(timers.timeouts.size, 0);
   }
+});
+
+test("Live listening stays active instead of being normalized to local idle", async () => {
+  const f = await stateFixture(false);
+  await f.poll();
+  f.live.active = true;
+  f.listener.state = "idle";
+  f.listener.event = { id: 1, phase: "listening", transcript: "Live listening" };
+  await f.poll();
+  assert.equal(f.current.status, "LISTENING");
+  assert.equal(f.current.transcript, "Live listening");
+  f.current.handlePillClick(); await flush();
+  assert.equal(f.calls.record, 0);
+  assert.equal(f.calls.stop, 0);
+});
+
+test("manual acquisition refuses a Live microphone owner", async () => {
+  const f = await stateFixture(false);
+  f.live.active = true;
+  await f.current.activate(); f.render();
+  assert.equal(f.current.status, "ERROR");
+  assert.match(f.current.errorMessage, /Gemini Live owns the microphone/);
+  assert.equal(f.calls.record, 0);
+  assert.equal(f.calls.stop, 0);
+});
+
+test("manual acquisition rechecks Live and released thread after local stop", async () => {
+  for (const owner of ["live", "thread", "unknown"]) {
+    const f = await stateFixture(false, { stopVoiceListener: async () => {
+      if (owner === "live") f.live.active = true;
+      if (owner === "thread") f.listener.thread_alive = true;
+      if (owner === "unknown") delete f.listener.thread_alive;
+    } });
+    await f.current.activate(); f.render();
+    assert.equal(f.current.status, "ERROR");
+    assert.match(f.current.errorMessage, /ownership is not released/);
+    assert.equal(f.calls.record, 0);
+  }
+});
+
+test("incomplete stop preserves opt-in until polling verifies microphone release", async () => {
+  const f = await stateFixture(true, { stopVoiceListener: async () => {
+    f.listener.enabled = false;
+    f.listener.thread_alive = true;
+    const error = new Error("still stopping");
+    error.listenerState = { ...f.listener };
+    throw error;
+  } });
+  await f.current.activate(); f.render();
+  assert.equal(f.current.status, "ERROR");
+  assert.equal(f.calls.record, 0);
+  f.current.cancel(); await flush(); f.render();
+  await f.poll(); await flush();
+  assert.equal(f.calls.start, 0);
+  f.listener.thread_alive = false;
+  await f.poll(); await flush();
+  assert.equal(f.calls.start, 1);
+  assert.equal(f.calls.record, 0);
+});
+
+test("a subsequent manual turn cannot overwrite an incomplete-stop opt-in", async () => {
+  let attempts = 0;
+  const f = await stateFixture(true, { stopVoiceListener: async () => {
+    f.listener.enabled = false;
+    if (++attempts === 1) {
+      f.listener.thread_alive = true;
+      throw new Error("still stopping");
+    }
+    f.listener.thread_alive = false;
+  } });
+  await f.current.activate(); f.render();
+  f.current.cancel(); await flush(); f.render();
+  assert.equal(f.calls.start, 0);
+  // Reconcile and acquire directly rather than waiting for the next status poll.
+  await f.current.activate(); f.render();
+  assert.equal(f.current.status, "LISTENING");
+  f.current.cancel(); await flush(); f.render();
+  assert.equal(f.calls.start, 1);
+  assert.equal(f.calls.record, 1);
+});
+
+test("restoration waits while Live owns the microphone", async () => {
+  const f = await stateFixture(true);
+  await f.current.activate(); f.render();
+  f.live.active = true;
+  f.current.cancel(); await flush(); f.render();
+  await f.poll(); await flush();
+  assert.equal(f.calls.start, 0);
+  f.live.active = false;
+  await f.poll(); await flush();
+  assert.equal(f.calls.start, 1);
+});
+
+const semanticCases = [
+  ["tool failure", { tool_result: { ok: false }, response_text: "Target not found." }, false],
+  ["blocked", { permission: { blocked: true }, response_text: "That action is blocked." }, false],
+  ["partial", { tool_result: { ok: false, result: { steps: [{ success: true }] } }, response_text: "Stopped after the first step." }, false],
+  ["pending", { permission: { needs_approval: true }, tool_result: { ok: false, needs_approval: true }, response_text: "Say yes to confirm." }, true],
+];
+
+for (const [name, payload, success] of semanticCases) {
+  test(`HTTP 200 ${name} maps to the correct manual state without replay`, async () => {
+    const timers = clock(); let requests = 0;
+    const api = load("lib/speechApi.js", ["runVoiceAgentBlob"], { window: timers,
+      fetch: async () => { requests++; return { ok: true, json: async () => payload }; },
+    });
+    const f = await stateFixture(false, { runVoiceAgentBlob: api.runVoiceAgentBlob });
+    await f.current.activate(); f.render();
+    await f.current.stopAndTranscribe(); f.render();
+    assert.equal(f.current.status, success ? "SUCCESS" : "ERROR");
+    assert.equal(success ? f.current.transcript : f.current.errorMessage, payload.response_text);
+    assert.equal(f.current.hasRetryBlob, false);
+    await f.current.retry();
+    assert.equal(requests, 1);
+    if (!success) {
+      f.current.handlePillClick(); f.render();
+      assert.equal(f.current.status, "SLEEPING");
+      assert.equal(requests, 1);
+    }
+  });
+}
+
+test("ambiguous transport failure cannot replay a possibly executed action", async () => {
+  let requests = 0;
+  const f = await stateFixture(false, { runVoiceAgentBlob: async () => {
+    requests++; throw new Error("Response lost after execution may have begun");
+  } });
+  await f.current.activate(); f.render();
+  await f.current.stopAndTranscribe(); f.render();
+  assert.equal(f.current.status, "ERROR");
+  assert.equal(f.current.hasRetryBlob, false);
+  await f.current.retry();
+  assert.equal(requests, 1);
 });

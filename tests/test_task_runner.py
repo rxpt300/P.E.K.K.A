@@ -47,6 +47,13 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.runner.execute_action.assert_not_called()
 
+    def test_real_find_miss_contract_stops_before_paste(self):
+        self.runner.execute_action.return_value = {"success": True, "found": False}
+        result = self.runner.task_multi_step({"command": "find missing report, paste"})
+        self.assertFalse(result["success"])
+        self.assertIn("Text not found", result["error"])
+        self.assertEqual(self.runner.execute_action.call_count, 1)
+
     def test_supported_steps_still_run(self):
         result = self.runner.task_multi_step({"command": "copy selected text, then paste clipboard"})
         self.assertTrue(result["success"])

@@ -60,6 +60,8 @@ the network. The API is not a remote-control service with authenticated users.
   not copy an unrelated selection and report success.
 - A cloud failure after a tool call does not replay the original command
   locally. Check the app before retrying an interrupted command.
+- Cancel stops local capture and waiting. It does not undo a desktop action
+  that the backend already dispatched. Check the app before repeating it.
 - Unrelated speech clears pending approval. Only a complete approval phrase,
   such as `Yes, go ahead`, confirms the pending action.
 

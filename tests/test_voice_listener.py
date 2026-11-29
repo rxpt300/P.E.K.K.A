@@ -149,6 +149,47 @@ class VoiceListenerTests(unittest.TestCase):
         self.assertEqual(self.listener.event["phase"], "listening")
         self.listener.stop()
 
+    def assert_completed_payload(self, payload, phase):
+        self.listener._acquire_busy(self.generation)
+        self.listener.complete_turn(payload, generation=self.generation)
+        self.assertEqual(self.listener.event["phase"], phase)
+        self.assertEqual(self.listener.event["response_text"], payload["response_text"])
+        if phase == "error":
+            self.assertEqual(self.listener.event["error"], payload["response_text"])
+        self.assertFalse(self.listener._busy.locked())
+
+    def test_background_tool_failure_is_error_without_exception(self):
+        self.assert_completed_payload({
+            "tool_result": {"ok": False, "error": "not found"},
+            "response_text": "The target was not found.",
+        }, "error")
+
+    def test_background_blocked_action_is_error_without_exception(self):
+        self.assert_completed_payload({
+            "permission": {"blocked": True, "reason": "denied"},
+            "response_text": "This action is blocked.",
+        }, "error")
+
+    def test_background_partial_execution_remains_error(self):
+        self.assert_completed_payload({
+            "tool_result": {"ok": False, "result": {"steps": [{"success": True}]}},
+            "response_text": "Stopped after the first step. Check the current app.",
+        }, "error")
+
+    def test_background_pending_approval_preserves_prompt(self):
+        self.assert_completed_payload({
+            "permission": {"needs_approval": True},
+            "tool_result": {"ok": False, "needs_approval": True},
+            "response_text": "Say yes to confirm or cancel to abort.",
+        }, "success")
+
+    def test_background_fallback_warning_is_not_semantic_failure(self):
+        self.assert_completed_payload({
+            "errors": ["cloud unavailable; local fallback used"],
+            "tool_result": {"ok": True},
+            "response_text": "Opened locally.",
+        }, "success")
+
 
 class AsyncVoiceListenerTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_async_completion_cannot_replace_or_unlock_new_generation(self):

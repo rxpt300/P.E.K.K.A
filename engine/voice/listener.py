@@ -194,9 +194,15 @@ class VoiceListener:
             transcript = str((result or {}).get("transcript") or self.last_transcript or "")
             errors = (result or {}).get("errors") or []
             detail = error or ("; ".join(map(str, errors)) if errors else None)
+            permission = (result or {}).get("permission") or {}
+            tool_result = (result or {}).get("tool_result") or {}
+            pending = permission.get("needs_approval") is True or tool_result.get("needs_approval") is True
+            failed = permission.get("blocked") is True or (tool_result.get("ok") is False and not pending)
+            if failed and not error:
+                detail = response or str(tool_result.get("error") or permission.get("reason") or "Voice command failed.")
             self.last_error = detail
             self.state = "listening"
-            self._publish("error" if error else "success", transcript=transcript, response_text=response, error=detail,
+            self._publish("error" if error or failed else "success", transcript=transcript, response_text=response, error=detail,
                           generation=generation)
             self._release_busy(generation)
 

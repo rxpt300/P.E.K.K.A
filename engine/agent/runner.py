@@ -77,6 +77,8 @@ def task_multi_step(params: dict[str, Any]) -> dict[str, Any]:
         elif low.startswith("find "):
             needle = clause[5:].strip()
             res = execute_action({"action": "find_text", "text": needle})
+            if res.get("found") is False:
+                res = {**res, "success": False, "error": f"Text not found: {needle}"}
         elif low.startswith("click "):
             target = clause[6:].strip()
             res = execute_action({"action": "click_text", "text": target})
