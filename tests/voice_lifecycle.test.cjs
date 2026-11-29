@@ -153,6 +153,21 @@ test("listener handoff errors are shown without recording or action retry", asyn
   assert.equal(f.calls.agent, 0);
 });
 
+test("listener preflight preserves authentication errors and never acquires the microphone", async () => {
+  const f = await stateFixture(false, {
+    getVoiceStatus: async (options) => {
+      assert.equal(options?.strict, true);
+      throw new Error("Backend authentication is not configured. Restart with run.bat.");
+    },
+  });
+  await f.current.activate(); f.render();
+  assert.equal(f.current.status, "ERROR");
+  assert.match(f.current.errorMessage, /Backend authentication is not configured/);
+  assert.equal(f.calls.record, 0);
+  assert.equal(f.calls.stop, 0);
+  assert.equal(f.calls.agent, 0);
+});
+
 test("listener silence and errors leave pill interaction available", async () => {
   const f = await stateFixture(true);
   await f.poll();

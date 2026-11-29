@@ -13,6 +13,17 @@ Floating desktop voice interface built with **Next.js (JavaScript) + React + Tai
 
 Run `run.bat`. It installs missing frontend and Python dependencies, installs Ollama if needed, ensures the local `llama3.2` model is present, starts the speech backend, waits for offline STT readiness, and launches the Tauri desktop app. The script reuses an already running Pekka backend and no longer kills processes by port number.
 
+`run.bat` delegates to `run.ps1`. Both entry points create/load the same private
+control key before starting the backend and desktop app. `run.bat --check`
+performs setup checks without starting the backend or desktop app.
+
+If an older launch shows "Could not verify microphone listener state", close
+the old app and its backend first. Start the updated app with `run.bat` or
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run.ps1`.
+Do not delete the key file or disable authentication. Listener preflight now
+distinguishes authentication, backend availability, origin, timeout, and invalid
+response errors. Background polling remains quiet on failure.
+
 Pekka uses click-to-talk by default: click the pill to start recording, speak, then click again to submit. Successful turns return the pill to sleep automatically. Set `PEKKA_CONTINUOUS_LISTEN=true` only if you want optional background wake listening.
 
 The local LLM endpoint defaults to `http://127.0.0.1:11434/v1`; set `PEKKA_LLM_BASE_URL` or `PEKKA_LLM_MODEL` to use another local model. If no local LLM is reachable at runtime, Pekka falls back to deterministic offline intent rules.
