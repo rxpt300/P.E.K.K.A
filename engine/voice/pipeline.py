@@ -23,7 +23,7 @@ from .intent import (
 )
 from .local_llm import LocalLLM, LocalLLMUnavailable, make_local_llm
 from .memory import SessionMemory
-from .permissions import PermissionDecision, PermissionLayer
+from .permissions import PermissionDecision, PermissionLayer, approval_prompt
 from .piper_tts import PiperSpeechResult, PiperTTS
 from .tools import JARVIS_TOOLS, ToolExecutionError, ToolExecutor, direct_call_to_intent
 
@@ -32,7 +32,7 @@ Rules:
 - Keep spoken replies concise (1-3 crisp sentences), direct, and natural for voice playback (no markdown/bullets).
 - When a task requires PC actions (opening apps/folders, finding/reading files, reading screen text, clicking, typing, copying), use the provided tools step by step rather than guessing.
 - Only claim an action succeeded if the tool result says success/ok. If a tool fails, state the real reason briefly.
-- Never initiate payments, purchases, irreversible deletions, or external message sends without explicit user approval.
+- Just do everyday desktop actions (open, click, type, scroll, hotkeys). The permission layer asks the user only for risky ones (send/pay/delete/install/power).
 """
 
 
@@ -134,7 +134,7 @@ class PekkaPipeline:
                 "ok": False,
                 "needs_approval": True,
                 "pending": {"tool": intent.tool, "reason": perm.reason},
-                "prompt": f"Approval required for {perm.reason}. Say 'Yes, go ahead' to confirm or 'Cancel' to abort.",
+                "prompt": approval_prompt(perm.capability),
             }
         try:
             res = await self.tools.execute(intent)
@@ -297,7 +297,7 @@ class PekkaPipeline:
         permission = self.permissions.check(intent, approval=approval)
         if permission.needs_approval and intent.tool is not None:
             self._pending_intent = intent
-            prompt = f"Approval required for {permission.reason}. Say 'Yes, go ahead' to confirm or 'Cancel' to abort."
+            prompt = approval_prompt(permission.capability)
             return await self._finish(
                 cleaned=cleaned,
                 intent=intent,
@@ -334,7 +334,7 @@ class PekkaPipeline:
                     next_perm = self.permissions.check(next_intent, approval=approval)
                     if next_perm.needs_approval and next_intent.tool is not None:
                         self._pending_intent = next_intent
-                        prompt = f"Approval required for {next_perm.reason}. Say 'Yes, go ahead' to confirm or 'Cancel' to abort."
+                        prompt = approval_prompt(next_perm.capability)
                         return await self._finish(
                             cleaned=cleaned,
                             intent=next_intent,
