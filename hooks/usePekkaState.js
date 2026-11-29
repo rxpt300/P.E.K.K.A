@@ -188,6 +188,7 @@ export function usePekkaState({
   const isSubmittingRef = useRef(false);
   const lastAudioBlobRef = useRef(null);
   const requestAbortRef = useRef(null);
+  const activateRef = useRef(null);
   const healthPollTimerRef = useRef(null);
   const isMountedRef = useRef(true);
   const onTranscriptRef = useRef(onTranscript);
@@ -409,6 +410,18 @@ export function usePekkaState({
           transcript: finalText,
         });
         onTranscriptRef.current?.(result);
+        if (result.permission?.needs_approval) {
+          // Risky action: keep P.E.K.K.A awake and reopen the mic for "yes" / "cancel"
+          // once the spoken question has (roughly) finished, instead of falling asleep.
+          const speakMs = Math.min(6000, 900 + finalText.length * 65);
+          scheduleTimer(() => {
+            if (activeSessionIdRef.current !== targetSessionId) return;
+            dispatch({ type: "SLEEP" });
+            statusRef.current = PEKKA_STATES.SLEEPING;
+            activateRef.current?.();
+          }, speakMs);
+          return;
+        }
         scheduleSuccessHold(targetSessionId);
       } catch (error) {
         if (
@@ -429,7 +442,7 @@ export function usePekkaState({
         }
       }
     },
-    [scheduleHealthPoll, scheduleSuccessHold]
+    [scheduleHealthPoll, scheduleSuccessHold, scheduleTimer]
   );
 
   const activate = useCallback(async () => {
@@ -485,6 +498,10 @@ export function usePekkaState({
       });
     }
   }, [cleanupAudioResources, clearAllTimers, startRecording]);
+
+  useEffect(() => {
+    activateRef.current = activate;
+  }, [activate]);
 
   const stopAndTranscribe = useCallback(async () => {
     if (

@@ -29,11 +29,11 @@ Rules:
 - For pure conversation use intent="chat", tool=null.
 - For desktop actions use intent="tool" with tool.name="pekka_act".
   pekka_act args: {"action":"click"|"double_click"|"right_click"|"click_text"|"type"|"type_into"|"hotkey"|"scroll"|"move"|"mouse_drag"|"list_windows"|"window_control"|"find_controls"|"read_window"|"open_folder"|"select_files"|"wait_for_window"|"open_app"|"find_apps"|"close_app"|"open_url"|"find_files"|"list_folder"|"open_path"|"recent_downloads"|"read_document"|"clipboard_get"|"clipboard_set"|"media"|"system_status", ...}
-  click/type/hotkey/mouse_drag/close_app/clipboard_set require permission; open_app/open_folder/find_files/read_document/media/system_status/read/list/move/scroll are lower risk.
+  Everyday actions (click/type/hotkey/scroll/open/close/clipboard/media) just run; the permission layer itself asks the user before risky ones (send, pay, delete, install, power).
 - When asked to read, scan, or describe visible screen text (including "what's on my screen"), use tool.name="pekka_ocr" with empty args. The tool output is the recognized screen text; use it to answer.
 - When asked to capture or take a screenshot, use tool.name="pekka_screen" with empty args.
-- Never pay, send, buy, delete, confirm, submit, restart, shutdown. intent="blocked".
-- If action needs user confirmation, intent="needs_approval", requires_approval=true.
+- Never enter passwords, card numbers, OTPs or complete payments: intent="blocked".
+- Do not ask for confirmation yourself; use intent="tool" and the permission layer decides.
 - For multi-step tasks where you need tool output before the next step, set "done": false.
 - Keep response_text short.
 """
@@ -90,8 +90,8 @@ def noop_intent(transcript: str, response_text: str | None = None) -> Intent:
     return Intent(intent="chat", tool=None, response_text=response_text if response_text is not None else transcript, raw={})
 
 
-_APPROVAL_RE = re.compile(r"^(yes,?\s*)?(go ahead|confirm|approved?|do it|proceed|yes please|yes)\b", re.I)
-_CANCEL_RE = re.compile(r"^(no|cancel|abort|stop|never\s*mind|don'?t)\b", re.I)
+_APPROVAL_RE = re.compile(r"^(?:(?:hey\s+)?p\.?e\.?k\.?k\.?a\.?,?\s*)?(yes|yeah|yep|yup|sure|ok(?:ay)?|go ahead|go on|confirm|approved?|do it|proceed|alright|please do)\b", re.I)
+_CANCEL_RE = re.compile(r"^(?:(?:hey\s+)?p\.?e\.?k\.?k\.?a\.?,?\s*)?(no|nope|nah|cancel|abort|stop|never\s*mind|don'?t)\b", re.I)
 _SCREEN_READ_RE = re.compile(
     r"\b(?:read|scan|describe|summari[sz]e)\b.{0,60}\b(?:screen|display|window)\b"
     r"|\bwhat(?:'s|\s+is)\s+(?:shown|displayed|visible)\b"
@@ -122,7 +122,7 @@ def offline_fallback_intent(transcript: str, *, wake_name: str = "P.E.K.K.A") ->
         return Intent(intent="noop", response_text="", raw={})
     low = cleaned.lower().strip()
 
-    if re.search(r"\b(delete|wipe|format|shutdown|restart|pay|purchase|buy)\b", low):
+    if re.search(r"\b(wipe|format (?:the |my )?(?:disk|drive)|pay|purchase|buy)\b", low):
         return Intent(
             intent="blocked",
             tool=None,
