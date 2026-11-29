@@ -3,6 +3,35 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
+# Reuse a user-private key so a second launch can connect to the same backend.
+# Never write this key into frontend source, NEXT_PUBLIC variables, or logs.
+if (-not $env:PEKKA_CONTROL_TOKEN) {
+    $keyDirectory = Join-Path $env:LOCALAPPDATA "Pekka"
+    if (-not (Test-Path $keyDirectory)) {
+        New-Item -ItemType Directory -Path $keyDirectory | Out-Null
+    }
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($identity)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $keyDirectory -AclObject $acl
+    $keyPath = Join-Path $keyDirectory "control-token"
+    if (-not (Test-Path $keyPath)) {
+        $bytes = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $key = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+        [System.IO.File]::WriteAllText($keyPath, $key)
+    }
+    $env:PEKKA_CONTROL_TOKEN = [System.IO.File]::ReadAllText($keyPath).Trim()
+}
+if ($env:PEKKA_CONTROL_TOKEN.Length -lt 32 -or $env:PEKKA_CONTROL_TOKEN -match '\s') {
+    throw "PEKKA_CONTROL_TOKEN must contain at least 32 characters without whitespace."
+}
+$controlHeaders = @{ Authorization = "Bearer $env:PEKKA_CONTROL_TOKEN" }
+
 # Make sure user and machine tools are on PATH for this session.
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
@@ -94,6 +123,9 @@ $backendReady = $false
 try {
     $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8000/health" -UseBasicParsing -TimeoutSec 2
     $health = $resp.Content | ConvertFrom-Json
+    if (-not $health.auth_required) {
+        throw "An older unauthenticated backend is running. Stop it, then run this launcher again."
+    }
     if ($health.model -like "*parakeet*" -or $health.model -like "*whisper*") {
         $backendReady = $true
         Write-Host "P.E.K.K.A speech backend already running."
@@ -101,7 +133,7 @@ try {
         throw "A non-P.E.K.K.A speech backend is using port 8000. Close it, then run this launcher again."
     }
 } catch {
-    if ($_.Exception.Message -like "A non-P.E.K.K.A*") {
+    if ($_.Exception.Message -like "A non-P.E.K.K.A*" -or $_.Exception.Message -like "An older unauthenticated*") {
         throw
     }
     Write-Host "Starting speech backend (FastAPI + Parakeet / Whisper)..."
@@ -127,6 +159,13 @@ for ($i = 0; $i -lt 120; $i++) {
 
 if (-not $backendReady) {
     Write-Warning "Backend did not become ready in time. Starting app anyway..."
+}
+
+# Verify the inherited key before the desktop app requests microphone access.
+try {
+    Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/voice/status" -Headers $controlHeaders -TimeoutSec 5 | Out-Null
+} catch {
+    throw "Backend authentication failed. Stop the existing backend, then run this launcher again."
 }
 
 # 6) Start the desktop app (blocks until you close it)

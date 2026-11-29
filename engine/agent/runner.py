@@ -16,9 +16,11 @@ pyautogui.PAUSE = 0.05
 
 def _find_text(items: list[dict[str, Any]], needle: str) -> dict[str, Any] | None:
     needle = needle.lower().strip()
+    if not needle:
+        return None
     for it in items:
         text = str(it.get("text", "")).lower().strip()
-        if needle in text or text in needle:
+        if text and needle in text:
             return it
     return None
 
@@ -41,15 +43,18 @@ def task_hover_and_read(params: dict[str, Any]) -> dict[str, Any]:
 
 def task_scroll_to_text(params: dict[str, Any]) -> dict[str, Any]:
     needle = str(params.get("text") or params.get("needle") or "")
-    max_attempts = int(params.get("max_attempts", 8))
-    scroll_amount = int(params.get("scroll_amount", -300))
+    if not needle.strip():
+        return {"success": False, "error": "scroll_to_text requires non-empty text"}
+    max_attempts = max(1, min(int(params.get("max_attempts", 8)), 20))
+    scroll_amount = max(-20, min(int(params.get("scroll_amount", -3)), 20))
     for attempt in range(max_attempts):
         image, _, _ = capture_screen_array()
         hit = _find_text(run_ocr(image), needle)
         if hit:
             return {"success": True, "task": "task_scroll_to_text", "hit": hit, "attempt": attempt}
-        pyautogui.scroll(scroll_amount)
-        time.sleep(0.3)
+        if attempt + 1 < max_attempts:
+            pyautogui.scroll(scroll_amount)
+            time.sleep(0.3)
     return {"success": False, "task": "task_scroll_to_text", "error": f"text not found after {max_attempts} scrolls: {needle}"}
 
 
@@ -72,20 +77,29 @@ def task_multi_step(params: dict[str, Any]) -> dict[str, Any]:
         elif low.startswith("find "):
             needle = clause[5:].strip()
             res = execute_action({"action": "find_text", "text": needle})
+            if res.get("found") is False:
+                res = {**res, "success": False, "error": f"Text not found: {needle}"}
         elif low.startswith("click "):
             target = clause[6:].strip()
             res = execute_action({"action": "click_text", "text": target})
-        elif "copy" in low:
+        elif re.fullmatch(r"copy(?: (?:the )?(?:selection|selected text))?", low):
             res = execute_action({"action": "hotkey", "keys": ["ctrl", "c"]})
-        elif "paste" in low:
+        elif re.fullmatch(r"paste(?: (?:the )?clipboard)?", low):
             res = execute_action({"action": "hotkey", "keys": ["ctrl", "v"]})
         elif low.startswith("read ") or "read screen" in low:
             res = execute_action({"action": "read_screen"})
         else:
-            res = {"success": True, "skipped": clause, "note": "requires LLM or explicit UI target"}
+            res = {"success": False, "error": f"Unsupported step: {clause}. Use a local model or give an explicit UI action."}
         steps_log.append({"clause": clause, "result": res})
+        if not res.get("success", False):
+            return {
+                "success": False,
+                "task": "multi_step",
+                "error": res.get("error") or res.get("message") or f"Step failed: {clause}",
+                "steps": steps_log,
+            }
         time.sleep(0.25)
-    return {"success": all(s["result"].get("success", True) for s in steps_log), "task": "multi_step", "steps": steps_log}
+    return {"success": True, "task": "multi_step", "steps": steps_log}
 
 
 def run_task(task: str, params: dict[str, Any] | None = None) -> dict[str, Any]:

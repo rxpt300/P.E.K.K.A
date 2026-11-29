@@ -20,7 +20,6 @@ from engine.speech.stt_service import (
 )
 from engine.vision.service import (
     capture_screen,
-    execute_action,
     run_ocr,
     screenshot_base64,
 )
@@ -130,9 +129,8 @@ async def get_health(request: Request) -> dict:
         "model_status": speech_service.status,
         "model": speech_service.model_name,
         "ready": speech_service.ready,
-        "parakeet_ready": speech_service.parakeet.ready,
-        "whisper_ready": speech_service.whisper.ready,
-        "error": speech_service.error,
+        "auth_required": True,
+        "error": "Speech model is unavailable." if speech_service.error else None,
     }
 
 
@@ -237,18 +235,14 @@ async def act(request: Request) -> dict:
     if not isinstance(action, dict):
         raise HTTPException(status_code=400, detail="Action must be a JSON object.")
 
-    # Attach screen dimensions for coordinate scaling when missing.
-    if "src_w" not in action or "src_h" not in action:
-        try:
-            from engine.vision.service import capture_screen_array
-
-            _, w, h = capture_screen_array()
-            action.setdefault("src_w", w)
-            action.setdefault("src_h", h)
-        except Exception:  # noqa: BLE001
-            pass
-
-    return execute_action(action)
+    pipeline = request.app.state.pekka_pipeline
+    # /api/act is not a privileged shortcut: it follows the same permission
+    # path as voice commands and never accepts request-supplied approval.
+    action.pop("approval", None)
+    outcome = await pipeline.execute_named_tool("pekka_act", action, approval=False)
+    if outcome.get("ok") and isinstance(outcome.get("result"), dict):
+        return outcome["result"]
+    return outcome
 
 
 @router.get("/api/voice/status")
@@ -296,7 +290,9 @@ async def voice_mode_set(request: Request) -> dict:
         body = await request.json()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
-    mode = str((body or {}).get("mode") or "auto")
+    if not isinstance(body, dict) or body.get("mode") not in ("offline", "auto"):
+        raise HTTPException(status_code=400, detail="mode must be 'offline' or 'auto'")
+    mode = body["mode"]
     pipeline = request.app.state.pekka_pipeline
     selected = pipeline.set_mode(mode)
     if selected == "offline" and pipeline.live and pipeline.live.active:
@@ -312,6 +308,8 @@ async def voice_live_start(request: Request) -> dict:
     live = getattr(request.app.state, "live_voice", None) or pipeline.live
     if live is None:
         raise HTTPException(status_code=503, detail="Live voice is not initialized.")
+    if not pipeline.gemini.configured:
+        raise HTTPException(status_code=403, detail="Gemini Live requires explicit auto mode and a configured API key.")
     if listener and listener.enabled:
         listener.stop()
     try:
@@ -380,7 +378,7 @@ async def voice_command(request: Request) -> dict:
         transcript=str(body["transcript"]),
         speak=bool(body.get("speak", False)),
         play_local=bool(body.get("play_local", False)),
-        approval=bool(body.get("approval", False)),
+        approval=False,
         require_wake_word=bool(body.get("require_wake_word", False)),
         wake_name=str(body.get("wake_name") or "P.E.K.K.A"),
     )
@@ -393,7 +391,6 @@ async def voice_agent(
     file: UploadFile = File(...),
     speak: bool = Form(False),
     play_local: bool = Form(False),
-    approval: bool = Form(False),
     require_wake_word: bool = Form(False),
     wake_name: str = Form("P.E.K.K.A"),
     language: str | None = Form(None),
@@ -420,7 +417,7 @@ async def voice_agent(
                 audio_path=temp_path,
                 speak=speak,
                 play_local=play_local,
-                approval=approval,
+                approval=False,
                 require_wake_word=require_wake_word,
                 wake_name=wake_name,
                 language=language,

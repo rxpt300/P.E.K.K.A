@@ -90,8 +90,8 @@ def noop_intent(transcript: str, response_text: str | None = None) -> Intent:
     return Intent(intent="chat", tool=None, response_text=response_text if response_text is not None else transcript, raw={})
 
 
-_APPROVAL_RE = re.compile(r"^(yes,?\s*)?(go ahead|confirm|approved?|do it|proceed|yes please|yes)\b", re.I)
-_CANCEL_RE = re.compile(r"^(no|cancel|abort|stop|never\s*mind|don'?t)\b", re.I)
+_APPROVAL_RE = re.compile(r"^(?:yes[,\s]+)?(?:go ahead|confirm|approved?|do it|proceed|yes please|yes)[.!?\s]*$", re.I)
+_CANCEL_RE = re.compile(r"\b(no|cancel|abort|stop|never\s*mind|don'?t|do\s+not)\b", re.I)
 _SCREEN_READ_RE = re.compile(
     r"\b(?:read|scan|describe|summari[sz]e)\b.{0,60}\b(?:screen|display|window)\b"
     r"|\bwhat(?:'s|\s+is)\s+(?:shown|displayed|visible)\b"
@@ -112,7 +112,7 @@ def is_approval_phrase(text: str) -> bool:
 
 
 def is_cancel_phrase(text: str) -> bool:
-    return bool(_CANCEL_RE.match((text or "").strip()))
+    return bool(_CANCEL_RE.search((text or "").strip()))
 
 
 def offline_fallback_intent(transcript: str, *, wake_name: str = "P.E.K.K.A") -> Intent:

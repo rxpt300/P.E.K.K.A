@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from .intent import (
 )
 from .local_llm import LocalLLM, LocalLLMUnavailable, make_local_llm
 from .memory import SessionMemory
+from .mode import current_mode, select_mode
 from .permissions import PermissionDecision, PermissionLayer
 from .piper_tts import PiperSpeechResult, PiperTTS
 from .tools import JARVIS_TOOLS, ToolExecutionError, ToolExecutor, direct_call_to_intent
@@ -108,13 +108,10 @@ class PekkaPipeline:
         }
 
     def mode(self) -> str:
-        raw = os.getenv("PEKKA_LLM_MODE", "auto").strip().lower()
-        return "offline" if raw == "offline" else "auto"
+        return current_mode()
 
     def set_mode(self, mode: str) -> str:
-        clean = "offline" if str(mode).strip().lower() == "offline" else "auto"
-        os.environ["PEKKA_LLM_MODE"] = clean
-        return clean
+        return select_mode(mode)
 
     async def _transcribe_audio(self, audio_path: str | Path, language: str | None) -> Any:
         try:
@@ -230,17 +227,29 @@ class PekkaPipeline:
                     errors=tuple(errors),
                 )
 
+            # Unrelated or ambiguous speech cannot leave an old action armed.
+            self._pending_intent = None
+
         context = self.memory.context_summary(limit=6)
 
         # 4A) Gemini fast Flash native tool-calling path (when PEKKA_LLM_MODE != offline and key configured)
         if cleaned and self.gemini.configured:
+            attempted_tools: list[dict[str, Any]] = []
+
+            async def run_cloud_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                # Record before execution: a failed call can have partial effects.
+                attempted_tools.append({"name": name})
+                outcome = await self.execute_named_tool(name, args, approval=approval)
+                attempted_tools[-1]["outcome"] = outcome
+                return outcome
+
             try:
                 gem = await self.gemini.run_turn(
                     system=JARVIS_SYSTEM,
                     user_text=cleaned,
                     context_summary=context,
                     tool_schemas=JARVIS_TOOLS,
-                    execute_tool=lambda fn, fargs: self.execute_named_tool(fn, fargs, approval=approval),
+                    execute_tool=run_cloud_tool,
                 )
                 if gem.pending_approval is not None:
                     pend_intent = self._pending_intent or Intent(
@@ -283,6 +292,23 @@ class PekkaPipeline:
                     errors=tuple(errors),
                 )
             except GeminiUnavailable as exc:
+                if attempted_tools:
+                    # Never replay the original request after cloud tools ran.
+                    response = "Cloud assistance stopped after a tool call. Check the current app before you try again."
+                    self.memory.add_turn("user", cleaned)
+                    self.memory.add_turn("assistant", response)
+                    return await self._finish(
+                        cleaned=cleaned,
+                        intent=noop_intent(cleaned, response),
+                        permission=PermissionDecision(True, False, False, "cloud turn interrupted"),
+                        tool_result={"ok": False, "error": response},
+                        response_text=response,
+                        speak=speak,
+                        play_local=play_local,
+                        require_wake_word=require_wake_word,
+                        wake_triggered=wake_triggered,
+                        errors=tuple(errors + ["cloud turn interrupted; automatic replay disabled"]),
+                    )
                 errors.append(f"gemini fallback to offline ({exc})")
 
         # 4B) Offline Local LLM (Ollama) -> Offline Rule Parser fallback
@@ -441,7 +467,9 @@ def _response_from_tool(tool_result: dict[str, Any] | None) -> str:
     if not tool_result:
         return ""
     if tool_result.get("ok") is False:
-        return f"I couldn't do that: {tool_result.get('error', 'tool failed')}"
+        result = tool_result.get("result") or {}
+        detail = tool_result.get("error") or result.get("error") or result.get("message") or "tool failed"
+        return f"I couldn't do that: {detail}"
     result = tool_result.get("result")
     if isinstance(result, dict):
         if result.get("message"):

@@ -12,10 +12,13 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from engine.vision.capture import capture_primary_rgb, physical_pixels, validate_desktop_point
+
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _PS_PRELUDE = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 Add-Type -Namespace P -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr v);'
 [void][P.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 $a = $env:PEKKA_UIA_ARG | ConvertFrom-Json
@@ -41,16 +44,16 @@ switch ($a.action) {
 _UIA_SCRIPT = _PS_PRELUDE + r"""
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $AE = [Windows.Automation.AutomationElement]
-$win = if ($a.hwnd) { $AE::FromHandle([IntPtr][long]$a.hwnd) } else { $AE::RootElement }
+$win = $AE::FromHandle([IntPtr][long]$a.hwnd)
 $q = ([string]$a.text).Trim().ToLower()
 $found = @()
-$scope = if ($a.hwnd) { [Windows.Automation.TreeScope]::Descendants } else { [Windows.Automation.TreeScope]::Children }
-$all = $win.FindAll($scope, [Windows.Automation.Condition]::TrueCondition)
+$all = $win.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
 foreach ($e in $all) {
   $c = $e.Current
   if (-not $c.Name -or $c.IsOffscreen) { continue }
   $n = $c.Name.Trim().ToLower()
   if ($q -and -not $n.Contains($q)) { continue }
+  if ($a.exact -and $n -ne $q) { continue }
   $r = $c.BoundingRectangle
   if ($r.IsEmpty -or $r.Width -le 1 -or $r.Height -le 1) { continue }
   $found += [pscustomobject]@{
@@ -118,6 +121,7 @@ def _run_ps(script: str, arg: dict[str, Any], timeout: int = 20) -> dict[str, An
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=timeout,
         creationflags=_CREATE_NO_WINDOW,
     )
@@ -139,7 +143,13 @@ def list_windows() -> list[dict[str, Any]]:
 
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    foreground = user32.GetForegroundWindow()
     wins: list[dict[str, Any]] = []
 
     def _proc_name(pid: int) -> str:
@@ -168,7 +178,7 @@ def list_windows() -> list[dict[str, Any]]:
             return True
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        wins.append({"hwnd": int(hwnd), "title": title, "app": _proc_name(pid.value)})
+        wins.append({"hwnd": int(hwnd), "title": title, "app": _proc_name(pid.value), "active": hwnd == foreground})
         return len(wins) < 40
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
@@ -182,7 +192,7 @@ def resolve_window(query: str = "") -> dict[str, Any] | None:
         return None
     q = (query or "").strip().lower()
     if not q:
-        return wins[0]
+        return next((w for w in wins if w.get("active")), wins[0])
     for w in wins:
         if q == (w.get("title") or "").lower() or q == (w.get("app") or "").lower():
             return w
@@ -205,9 +215,11 @@ def window_control(window: str, action: str) -> dict[str, Any]:
 
 
 def find_controls(window: str = "", text: str = "", limit: int = 30) -> dict[str, Any]:
-    """Discover UI Automation controls in a window (or desktop root if window is empty)."""
-    w = resolve_window(window) if window else None
-    hwnd = w["hwnd"] if w else 0
+    """Discover controls in the requested window, or the foreground window."""
+    w = resolve_window(window)
+    if w is None:
+        return {"success": False, "message": f"Window '{window or 'foreground'}' not found."}
+    hwnd = w["hwnd"]
     out = _run_ps(_UIA_SCRIPT, {"hwnd": hwnd, "text": text, "mode": "find", "limit": max(1, min(limit, 80))})
     return {
         "success": True,
@@ -217,6 +229,7 @@ def find_controls(window: str = "", text: str = "", limit: int = 30) -> dict[str
     }
 
 
+@physical_pixels()
 def uia_click_text(
     text: str,
     *,
@@ -224,17 +237,19 @@ def uia_click_text(
     button: str = "left",
     double: bool = False,
     index: int = 0,
+    exact: bool = False,
+    target_window: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Try clicking/invoking a control via UI Automation; returns None if not found so OCR can take over."""
     if os.name != "nt":
         return None
-    w = resolve_window(window) if window else None
-    if window and w is None:
+    w = target_window if target_window is not None else resolve_window(window)
+    if w is None:
         return None
-    hwnd = w["hwnd"] if w else 0
+    hwnd = w["hwnd"]
     pointer = button != "left" or double
     try:
-        out = _run_ps(_UIA_SCRIPT, {"hwnd": hwnd, "text": text, "mode": "click", "index": index, "pointer": pointer})
+        out = _run_ps(_UIA_SCRIPT, {"hwnd": hwnd, "text": text, "mode": "click", "index": max(0, index), "pointer": pointer, "exact": exact})
     except Exception:
         return None
     done = out.get("done")
@@ -252,6 +267,7 @@ def uia_click_text(
 
         p = out["picked"]
         cx, cy = p["x"] + p["w"] // 2, p["y"] + p["h"] // 2
+        validate_desktop_point(cx, cy)
         if double:
             pyautogui.doubleClick(cx, cy)
         elif button == "right":
@@ -268,6 +284,7 @@ def uia_click_text(
     return None
 
 
+@physical_pixels()
 def uia_type_into(
     label: str,
     text: str,
@@ -279,9 +296,11 @@ def uia_type_into(
     """Type into a field located by its UIA label."""
     if os.name != "nt":
         return {"success": False, "message": "UI Automation is only supported on Windows."}
-    w = resolve_window(window) if window else None
-    hwnd = w["hwnd"] if w else 0
-    out = _run_ps(_UIA_SCRIPT, {"hwnd": hwnd, "text": label, "mode": "type", "value": text, "index": index})
+    w = resolve_window(window)
+    if w is None:
+        return {"success": False, "message": f"Window '{window or 'foreground'}' not found."}
+    hwnd = w["hwnd"]
+    out = _run_ps(_UIA_SCRIPT, {"hwnd": hwnd, "text": label, "mode": "type", "value": text, "index": max(0, index)})
     done = out.get("done")
     if done == "none":
         return {"success": False, "message": f"No field labelled '{label}' found."}
@@ -290,9 +309,14 @@ def uia_type_into(
     if done in {"focused", "point"}:
         if done == "point":
             p = out["picked"]
-            pyautogui.click(p["x"] + p["w"] // 2, p["y"] + p["h"] // 2)
+            cx, cy = validate_desktop_point(p["x"] + p["w"] // 2, p["y"] + p["h"] // 2)
+            pyautogui.click(cx, cy)
         pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(text, interval=0.02)
+        from engine.vision.desktop_actions import paste_text
+
+        typed = paste_text(text)
+        if not typed.get("success"):
+            return typed
     if submit:
         pyautogui.press("enter")
     return {
@@ -336,6 +360,7 @@ def open_folder(name_or_path: str) -> dict[str, Any]:
     return {"success": True, "path": str(folder), "message": f"Opened folder {folder.name}"}
 
 
+@physical_pixels()
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Return (left, top, right, bottom) for a window handle on Windows."""
     if os.name != "nt" or not hwnd:
@@ -344,23 +369,45 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     from ctypes import wintypes
 
     rect = wintypes.RECT()
-    if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
     return None
 
 
+def capture_window_image(
+    window: str = "", *, target_window: dict[str, Any] | None = None,
+) -> tuple[Any, tuple[int, int], dict[str, Any]]:
+    """Visible primary-monitor portion of a window, plus its physical desktop origin.
+
+    Missing and wholly off-primary windows must never fall back to unrelated
+    primary-screen pixels. Capturing secondary monitors is deliberately unsupported.
+    """
+    w = target_window if target_window is not None else resolve_window(window)
+    if w is None:
+        raise ValueError(f"Window '{window or 'foreground'}' not found.")
+    rect = get_window_rect(w["hwnd"])
+    if rect is None:
+        raise ValueError(f"Could not measure window '{w['title']}'.")
+    image, monitor = capture_primary_rgb()
+    ml, mt = monitor["left"], monitor["top"]
+    l, t = max(ml, rect[0]), max(mt, rect[1])
+    r, b = min(ml + monitor["width"], rect[2]), min(mt + monitor["height"], rect[3])
+    if r <= l or b <= t:
+        raise ValueError(f"Window '{w['title']}' is outside the primary monitor; secondary-monitor capture is not supported.")
+    return image[t - mt:b - mt, l - ml:r - ml], (l, t), w
+
+
 def read_window(window: str = "") -> dict[str, Any]:
     """Capture a specific window (or foreground window) and read its text via RapidOCR."""
-    from engine.vision.service import capture_screen_array, run_ocr
+    from engine.vision.service import run_ocr
 
-    w = resolve_window(window)
-    image, screen_w, screen_h = capture_screen_array()
-    rect = get_window_rect(w["hwnd"]) if w else None
-    if rect is not None:
-        l, t, r, b = rect
-        l, t, r, b = max(0, l), max(0, t), min(screen_w, r), min(screen_h, b)
-        if r > l and b > t:
-            image = image[t:b, l:r]
+    try:
+        image, _, w = capture_window_image(window)
+    except (ValueError, RuntimeError) as exc:
+        return {"success": False, "message": str(exc)}
     items = run_ocr(image)
     text = "\n".join(it["text"] for it in items if it.get("text"))
     return {
