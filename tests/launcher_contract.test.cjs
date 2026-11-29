@@ -34,3 +34,11 @@ test("one private key is loaded before backend and desktop startup", () => {
   assert.match(powershell, /-Headers \$controlHeaders/);
   assert.doesNotMatch(powershell, /Stop-Process|taskkill/i);
 });
+
+test("shared launcher preserves optional Ollama fallback before starting the speech backend", () => {
+  const ollama = powershell.slice(powershell.indexOf("# 3) Ensure"), powershell.indexOf("if ($Check)"));
+  assert.match(ollama, /try\s*\{/);
+  assert.match(ollama, /catch\s*\{\s*Write-Warning "Optional Ollama setup failed/);
+  const fallback = ollama.slice(ollama.indexOf('Write-Warning "Optional Ollama setup failed'));
+  assert.doesNotMatch(fallback, /\bthrow\b|\bexit\b/);
+});

@@ -158,3 +158,19 @@ test("listener status timeout is bounded and cleans up", async () => {
   await assert.rejects(pending, /Listener status timed out or was cancelled/);
   assert.equal(cleared, 1);
 });
+
+test("listener response body abort remains a timeout rather than invalid status", async () => {
+  const { api } = speechClient(async () => ({}), {
+    fetch: async () => ({ ok: true, json: async () => {
+      const error = new Error("body read aborted"); error.name = "AbortError"; throw error;
+    } }),
+  });
+  await assert.rejects(api.getVoiceStatus({ strict: true }), /Listener status timed out or was cancelled/);
+});
+
+test("invalid listener JSON is classified without hiding transport errors", async () => {
+  const { api } = speechClient(async () => ({}), {
+    fetch: async () => ({ ok: true, json: async () => { throw new SyntaxError("invalid JSON"); } }),
+  });
+  await assert.rejects(api.getVoiceStatus({ strict: true }), /invalid listener status/);
+});

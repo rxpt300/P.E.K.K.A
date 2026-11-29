@@ -115,24 +115,29 @@ class LocalControlMiddleware:
         # and remains limited to loopback peers, hosts, and known origins above.
         if _is_api_path(path) and scope["method"] != "OPTIONS":
             if self.control_token is None:
-                await self._reject(send, 503, "API control token is not configured.")
+                await self._reject(send, 503, "API control token is not configured.", origin=origin)
                 return
             presented = _bearer_token(headers.get("authorization"))
             if presented is None or not _tokens_match(presented, self.control_token):
-                await self._reject(send, 401, "Valid bearer token required.")
+                await self._reject(send, 401, "Valid bearer token required.", origin=origin)
                 return
 
         await self.app(scope, receive, send)
 
     @staticmethod
-    async def _reject(send: Send, status: int, detail: str) -> None:
+    async def _reject(send: Send, status: int, detail: str, *, origin: str | None = None) -> None:
         body = ('{"detail":"' + detail + '"}').encode("utf-8")
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ]
+        # This middleware is outside CORS. After peer, Host and Origin checks,
+        # allow the trusted frontend to read auth failures without granting access.
+        if origin in ALLOWED_ORIGINS:
+            headers.extend([(b"access-control-allow-origin", origin.encode("ascii")), (b"vary", b"Origin")])
         await send({
             "type": "http.response.start",
             "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
+            "headers": headers,
         })
         await send({"type": "http.response.body", "body": body})

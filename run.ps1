@@ -70,39 +70,29 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 3) Ensure the local LLM runtime and configured model are ready.
-$ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
-$ollamaCommand = Get-Command ollama -ErrorAction SilentlyContinue
-if (-not (Test-Path $ollamaExe) -and $ollamaCommand) {
-    $ollamaExe = $ollamaCommand.Source
-}
-if (-not (Test-Path $ollamaExe)) {
-    Write-Host "Installing Ollama from its official Windows installer..."
-    $ollamaInstallerScript = Join-Path $env:TEMP "ollama-install.ps1"
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri "https://ollama.com/install.ps1" -OutFile $ollamaInstallerScript
-        & $ollamaInstallerScript
-    } finally {
-        Remove-Item -LiteralPath $ollamaInstallerScript -Force -ErrorAction SilentlyContinue
-    }
+try {
     $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
-}
-if (-not (Test-Path $ollamaExe)) {
-    throw "Ollama installation was not found. Install Ollama and run this launcher again."
-}
-
-$ollamaTags = $null
-for ($i = 0; $i -lt 6; $i++) {
-    try {
-        $ollamaTags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
-        break
-    } catch {
-        Start-Sleep -Seconds 2
+    $ollamaCommand = Get-Command ollama -ErrorAction SilentlyContinue
+    if (-not (Test-Path $ollamaExe) -and $ollamaCommand) {
+        $ollamaExe = $ollamaCommand.Source
     }
-}
-if ($null -eq $ollamaTags) {
-    Write-Host "Starting the local Ollama service..."
-    Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
-    for ($i = 0; $i -lt 30; $i++) {
+    if (-not (Test-Path $ollamaExe)) {
+        Write-Host "Installing Ollama from its official Windows installer..."
+        $ollamaInstallerScript = Join-Path $env:TEMP "ollama-install.ps1"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://ollama.com/install.ps1" -OutFile $ollamaInstallerScript
+            & $ollamaInstallerScript
+        } finally {
+            Remove-Item -LiteralPath $ollamaInstallerScript -Force -ErrorAction SilentlyContinue
+        }
+        $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+    }
+    if (-not (Test-Path $ollamaExe)) {
+        throw "Ollama installation was not found. Install Ollama and run this launcher again."
+    }
+
+    $ollamaTags = $null
+    for ($i = 0; $i -lt 6; $i++) {
         try {
             $ollamaTags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
             break
@@ -110,14 +100,28 @@ if ($null -eq $ollamaTags) {
             Start-Sleep -Seconds 2
         }
     }
-}
-if ($null -eq $ollamaTags) {
-    throw "Ollama did not become ready at http://127.0.0.1:11434."
-}
-if (-not @($ollamaTags.models | Where-Object { $_.name -like "llama3.2*" }).Count) {
-    Write-Host "Downloading the configured llama3.2 model (first launch only)..."
-    & $ollamaExe pull llama3.2
-    if ($LASTEXITCODE -ne 0) { throw "The llama3.2 model download failed." }
+    if ($null -eq $ollamaTags) {
+        Write-Host "Starting the local Ollama service..."
+        Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
+        for ($i = 0; $i -lt 30; $i++) {
+            try {
+                $ollamaTags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
+                break
+            } catch {
+                Start-Sleep -Seconds 2
+            }
+        }
+    }
+    if ($null -eq $ollamaTags) {
+        throw "Ollama did not become ready at http://127.0.0.1:11434."
+    }
+    if (-not @($ollamaTags.models | Where-Object { $_.name -like "llama3.2*" }).Count) {
+        Write-Host "Downloading the configured llama3.2 model (first launch only)..."
+        & $ollamaExe pull llama3.2
+        if ($LASTEXITCODE -ne 0) { throw "The llama3.2 model download failed." }
+    }
+} catch {
+    Write-Warning "Optional Ollama setup failed. Continuing with Gemini (if enabled) or offline rules. $($_.Exception.Message)"
 }
 
 if ($Check) {
@@ -126,7 +130,7 @@ if ($Check) {
             throw "Required tool '$tool' is not available on PATH."
         }
     }
-    Write-Host "[CHECK] Setup verification passed. Backend and desktop app were not started."
+    Write-Host "[CHECK] Setup verification passed. Speech backend and desktop app were not started."
     exit 0
 }
 

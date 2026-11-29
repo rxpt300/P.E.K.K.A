@@ -97,6 +97,30 @@ class LocalControlMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"executed": True})
         self.assertEqual(calls["count"], 1)
 
+    async def test_allowed_origins_can_read_auth_failures_without_api_execution(self):
+        for origin in ALLOWED_ORIGINS:
+            for token, expected_status in ((TOKEN, 401), (None, 503)):
+                with self.subTest(origin=origin, status=expected_status):
+                    app, calls = security_app(token=token)
+                    response = await request(app, "POST", "/api/tool", headers={"Origin": origin})
+                    self.assertEqual(response.status_code, expected_status)
+                    self.assertEqual(response.headers["access-control-allow-origin"], origin)
+                    self.assertEqual(response.headers["vary"], "Origin")
+                    self.assertNotIn("access-control-allow-credentials", response.headers)
+                    self.assertEqual(calls["count"], 0)
+
+    async def test_forbidden_origin_host_and_peer_never_receive_cors_grants(self):
+        app, calls = security_app()
+        for headers, client in (
+            ({"Origin": "https://evil.example"}, ("127.0.0.1", 50001)),
+            ({"Origin": "http://localhost:3000", "host": "evil.example"}, ("127.0.0.1", 50001)),
+            ({"Origin": "http://localhost:3000"}, ("192.168.1.5", 50001)),
+        ):
+            response = await request(app, "POST", "/api/tool", headers=headers, client=client)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("access-control-allow-origin", response.headers)
+        self.assertEqual(calls["count"], 0)
+
     async def test_unconfigured_or_short_token_fails_closed(self):
         self.assertIsNone(load_control_token({}))
         self.assertIsNone(load_control_token({"PEKKA_CONTROL_TOKEN": "short"}))
