@@ -42,3 +42,11 @@ test("shared launcher preserves optional Ollama fallback before starting the spe
   const fallback = ollama.slice(ollama.indexOf('Write-Warning "Optional Ollama setup failed'));
   assert.doesNotMatch(fallback, /\bthrow\b|\bexit\b/);
 });
+
+test("private key setup changes only access rules without owner or audit privileges", () => {
+  const setup = powershell.slice(0, powershell.indexOf("$controlHeaders ="));
+  assert.match(setup, /GetAccessControl\(\$keyDirectory, \[System\.Security\.AccessControl\.AccessControlSections\]::Access\)/);
+  assert.match(setup, /RemoveAccessRuleSpecific\(\$existingRule\)/);
+  assert.match(setup, /\[System\.IO\.Directory\]::SetAccessControl\(\$keyDirectory, \$acl\)/);
+  assert.doesNotMatch(setup, /Set-Acl|\.SetOwner\(|AccessControlSections\]::(?:Audit|All)/);
+});

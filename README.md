@@ -24,6 +24,11 @@ Do not delete the key file or disable authentication. Listener preflight now
 distinguishes authentication, backend availability, origin, timeout, and invalid
 response errors. Background polling remains quiet on failure.
 
+If an older launcher reports `SeSecurityPrivilege` at `Set-Acl`, update the
+project. Private key setup now changes only the folder's access rules. It does
+not change ownership or auditing rules. Do not run the whole app as Administrator
+to work around this error.
+
 Pekka uses click-to-talk by default: click the pill to start recording, speak, then click again to submit. Successful turns return the pill to sleep automatically. Set `PEKKA_CONTINUOUS_LISTEN=true` only if you want optional background wake listening.
 
 The local LLM endpoint defaults to `http://127.0.0.1:11434/v1`; set `PEKKA_LLM_BASE_URL` or `PEKKA_LLM_MODEL` to use another local model. If no local LLM is reachable at runtime, Pekka falls back to deterministic offline intent rules.

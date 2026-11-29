@@ -13,12 +13,16 @@ if (-not $env:PEKKA_CONTROL_TOKEN) {
         New-Item -ItemType Directory -Path $keyDirectory | Out-Null
     }
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    # Read and persist only discretionary access rules (DACL). Do not request
+    # audit/SACL access or change ownership; neither is needed for our own folder.
+    $acl = [System.IO.Directory]::GetAccessControl($keyDirectory, [System.Security.AccessControl.AccessControlSections]::Access)
     $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner($identity)
+    foreach ($existingRule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+        $acl.RemoveAccessRuleSpecific($existingRule)
+    }
     $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
     $acl.AddAccessRule($rule)
-    Set-Acl -LiteralPath $keyDirectory -AclObject $acl
+    [System.IO.Directory]::SetAccessControl($keyDirectory, $acl)
     $keyPath = Join-Path $keyDirectory "control-token"
     if (-not (Test-Path $keyPath)) {
         $bytes = New-Object byte[] 32
